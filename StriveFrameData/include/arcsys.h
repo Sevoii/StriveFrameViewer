@@ -336,6 +336,7 @@ public:
   FIELD(0x4, int, atk_level);
   FIELD(0x8, int, atk_level_clash);
   FIELD(0xC, int, damage);
+  BIT_FIELD(0x18, 0x1, locks_target);
   FIELD(0x24, int*, hitstop_enemy_addition);
   FIELD(0x30, int, hitstop);
   FIELD(0x34, int, grab_wait_time);
@@ -433,6 +434,7 @@ public:
   FIELD(0x118, int, hitbox_count);
   FIELD(0x15C, int, followup_hitbox_count);
   BIT_FIELD(0x1B0, 0x4000000, cinematic_counter);
+  BIT_FIELD(0x1B8, 0x20, self_attack_collision_disabled);
   FIELD(0x1CC, int, action_time);
   FIELD(0x1E8, int, act_reg_0);
   FIELD(0x288, int, hitstop);

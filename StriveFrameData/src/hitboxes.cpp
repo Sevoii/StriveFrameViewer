@@ -355,6 +355,9 @@ hitbox calc_throw_box(const asw_player &entity) {
   const auto pushbox_front = entity.pushbox_width() / 2 + entity.pushbox_front_offset;
   const int AIR_PUSHBOX_WIDTH_HALF = 50000;
   const int AIR_PUSHBOX_HEIGHT_HALF = 75000;
+  const auto x_min = entity.activation_range_x_min;
+  const auto x_max = entity.activation_range_x_max;
+  const bool has_x_limits = x_min < x_max;
 
   // Ground throws have `activation range y xxx` as -1 for both
   if (entity.activation_range_y_min == -1 && entity.activation_range_y_max == -1) {  // Ground throw calcs
@@ -365,9 +368,8 @@ hitbox calc_throw_box(const asw_player &entity) {
     // No throw height, use pushbox height for display
     box.h = (float)entity.pushbox_height();
   } else {  // Air calcs
-    // Basically only accounting for the x_min < 0 < x_max case; you can probably also account for x_min < x_max < 0 or 0 < x_min < x_max but I'm lazy
-    if (entity.activation_range_x_min < -1) {
-      box.x = (float) std::max(entity.activation_range_x_min, -entity.throw_range - 2 * AIR_PUSHBOX_WIDTH_HALF) + AIR_PUSHBOX_WIDTH_HALF;
+    if (has_x_limits && x_min < -1) {
+      box.x = (float) std::max(x_min, -entity.throw_range - 2 * AIR_PUSHBOX_WIDTH_HALF) + AIR_PUSHBOX_WIDTH_HALF;
       box.w = (float) -box.x;
     } else {
       // box.w already preset
@@ -375,8 +377,8 @@ hitbox calc_throw_box(const asw_player &entity) {
       box.w = -box.x;
     }
 
-    if (entity.activation_range_x_max > -1) {
-      box.w += (float) std::min(entity.activation_range_x_max, entity.throw_range + 2 * AIR_PUSHBOX_WIDTH_HALF) - AIR_PUSHBOX_WIDTH_HALF;
+    if (has_x_limits && x_max > -1) {
+      box.w += (float) std::min(x_max, entity.throw_range + 2 * AIR_PUSHBOX_WIDTH_HALF) - AIR_PUSHBOX_WIDTH_HALF;
     } else {
       box.w += (float) (pushbox_front + entity.throw_range);
     }
@@ -385,11 +387,24 @@ hitbox calc_throw_box(const asw_player &entity) {
     box.h = (float) (entity.activation_range_y_max - entity.activation_range_y_min) - AIR_PUSHBOX_HEIGHT_HALF * 2;
   }
 
+  if (has_x_limits) {
+    // Strive compares the target origin with both bounds in facing space.
+    // Apply them before projecting the box or mirroring it for left-facing moves.
+    const auto right = std::min(box.x + box.w, static_cast<float>(x_max));
+    box.x = std::max(box.x, static_cast<float>(x_min));
+    box.w = right - box.x;
+  }
+
   return box;
 }
 
 void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) {
   const auto count = entity.hitbox_count + entity.hurtbox_count;
+  const bool draw_grab = entity.is_player && active && entity.throw_range >= 0;
+  // A lock attack with a range box uses its attack rectangle to acquire the
+  // grab target. The purple range box already represents that attack.
+  const bool draw_strike = active && !entity.self_attack_collision_disabled &&
+                           !(draw_grab && entity.atk_param_hit.locks_target);
 
   int count_before_followup = 0;
   for (int i = 0; i < 18; i++)
@@ -408,7 +423,7 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
     const auto &box = entity.hitboxes[i];
 
     // Don't show inactive hitboxes
-    if (box.type == hitbox::box_type::hit && !active) {
+    if (box.type == hitbox::box_type::hit && !draw_strike) {
       continue;
     } else if (box.type == hitbox::box_type::hurt && entity.is_strike_invuln()) {
         continue;
@@ -438,8 +453,10 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
     }
 
     // Add throw hitbox if in use
-    if (player.throw_range >= 0 && active) {
-      hitboxes.push_back(calc_throw_box(player));
+    if (draw_grab) {
+      const auto grab = calc_throw_box(player);
+      if (grab.w > 0.f)
+        hitboxes.emplace_back(grab);
     }
   }
   
