@@ -79,26 +79,20 @@ public:
   FIELD(0xF24, bool, bNetworkBattle);
   // UpdatePauseState ends with PC->SetPause(pause || bPauseByFrameAdvantage). The game only writes this flag at
   // battle setup and on the network path, so offline it is free for the mod to hold the battle paused.
-  FIELD(0x25DD, bool, bPauseByFrameAdvantage);
+  FIELD(0x25E5, bool, bPauseByFrameAdvantage);
 };
 
 class asw_rollback
 {
 public:
-  struct backup_data
-  {
-    FIELD(0x0, bool, bSet);
-
-    char pad[0x8740];
-  };
-
   static asw_rollback *get();
 
   // A separate BATTLE_CRollbackManager owned by the mod, built with the engine's own constructor so it snapshots
   // exactly what netplay rollback does. The game's instance (GameState->Rollback) is never touched.
   // Must be created during a battle: the constructor sizes its buffers from the live object manager.
   static constexpr size_t OBJECT_SIZE = 0x4D0; // `new` size at the game's construction site
-  static constexpr size_t SLOT_SIZE = 0x8750;  // sizeof(SBackupData)
+  static constexpr size_t SLOT_SIZE = 0x8760;     // sizeof(SBackupData): SaveBackup/Rollback stride
+  static constexpr size_t SLOT_AUX_SIZE = 0x1850; // auxiliary allocation per slot, made in the constructor
   static bool owned_available();               // all engine functions were found
   static asw_rollback *create_owned(int max_frames);
   static void destroy_owned(asw_rollback *instance);
@@ -113,7 +107,7 @@ public:
   void clear_pawn_cache();
 
   FIELD(0x8, int, MaxBackupFrame);
-  FIELD(0x10, RC::Unreal::TArray<backup_data>, BackupData);
+  FIELD(0x10, char *, BackupData); // SLOT_SIZE-strided SBackupData array; each slot's first byte is bSet
   FIELD(0x20, int, CurrentBackupDataIndex);
   FIELD(0x28, RC::Unreal::uint64, ObjVectorBufferSize);
   FIELD(0x30, RC::Unreal::uint64, CharVectorBufferSize);
@@ -274,7 +268,7 @@ public:
   FIELD(0x910, int, entity_count);
   ARRAY_FIELD(0xC80, class asw_entity* [107], entities);
   ARRAY_FIELD(0x3868, asw_inputs[6], inputs);
-  FIELD(0x3E7C, int, GameFrame);
+  FIELD(0x3E84, int, GameFrame);
 };
 
 class asw_scene {
@@ -335,7 +329,7 @@ public:
 static_assert(sizeof(event_handler) == 0x58);
 
 class atk_param {
-  char pad[0x410];
+  char pad[0x440];
 
 public:
   FIELD(0x0, int, atk_type);
@@ -365,10 +359,10 @@ public:
   FIELD(0x304, int, guard_crush_time);
 };
 
-static_assert(sizeof(atk_param) == 0x410);
+static_assert(sizeof(atk_param) == 0x440);
 
 class atk_param_ex {
-  char pad[0xC0];
+  char pad[0xC4];
 
 public:
   FIELD(0x0, int, air_pushback_x);
@@ -383,7 +377,7 @@ public:
   FIELD(0x48, int, atk_soft_knockdown);
 };
 
-static_assert(sizeof(atk_param_ex) == 0xC0);
+static_assert(sizeof(atk_param_ex) == 0xC4);
 
 class ActionReqInfo {
   char pad[0x50];
@@ -412,37 +406,27 @@ enum SKILL_ACTIVE_FLAG {
 };
 
 class MoveData {
-  char pad[0x220]; // ghidra says 0x200, experimentation show 0x220
+  char pad[0x230];
 public:
-  ARRAY_FIELD(0x0, char[20], move_name); // m_SkillName
-  FIELD(0x1B8, SKILL_ACTIVE_FLAG, active_flag); // m_SkillActiveFlag
+  ARRAY_FIELD(0x4, char[32], move_name); // m_SkillName (live names at +4; next name at +0x24)
+  FIELD(0x1CC, SKILL_ACTIVE_FLAG, active_flag); // m_SkillActiveFlag
 
   const char *get_name() const { return &move_name[0]; }
 };
 
-// old moves size: 0x200 * 180 = 0x16800
-// new moves size: 0x220 * 180 = 0x17e80
-// move size diff: 0x17e80 - 0x16800 = 0x1680
-// old MDC size: 0x1aafc
-// new MDC size: 0x1aafc + 0x1680 = 0x1C17C
-// old m_SkillInfoCount offset: 0x18A1C
-// new m_SkillInfoCount offset: 0x18A1C + 0x1680 = 0x1A09C
 class MoveDataCollection {
-  char pad[0x1C17C];
+  char pad[0x1ABF8]; // extends through move_count; moves (180 * 0x230 = 0x189C0) come first
 
 public:
   ARRAY_FIELD(0x0, MoveData[180], moves); // m_SkillInfo
-  //ARRAY_FIELD(0x16804, int[180], indicies); // m_SkillRegisterIndexList
-  //FIELD(0x16AD4, long, index_count); // m_SkillRegisterNum
-  FIELD(0x1A09C, long, move_count); // m_SkillInfoCount,  Ghidra: 0x18A1C
-  //0x18A28 Hash of Skill Names
+  FIELD(0x1ABF6, uint16_t, move_count); // m_SkillInfoCount
 };
 
 class asw_entity {
 public:
   FIELD(0x18, bool, active);
   FIELD(0x20, bool, is_player);
-  FIELD(0x44, unsigned char, player_index);
+  FIELD(0x4C, unsigned char, player_index);
   FIELD(0x78, hitbox*, hitboxes);
   ARRAY_FIELD(0x114, int[19], box_counts);
   FIELD(0x114, int, hurtbox_count);
@@ -477,39 +461,34 @@ public:
   FIELD(0x4D4, int, vel_y);
   FIELD(0x4D8, int, gravity);
   FIELD(0x510, int, pushbox_front_offset);
-  FIELD(0x758, atk_param, atk_param_hit);
-  FIELD(0x798, int, activation_range_x_max);
-  FIELD(0x79C, int, activation_range_y_max);
-  FIELD(0x7A0, int, activation_range_x_min);
-  FIELD(0x7A4, int, activation_range_y_min);
-  FIELD(0x7A8, int, throw_range);
-  FIELD(0xB78, atk_param_ex, atk_param_ex_normal); // Outdated?
-  FIELD(0xC3C, atk_param_ex, atk_param_ex_counter); // Outdated?
-  FIELD(0xD20, atk_param, atk_param_defend); // Outdated?
-  FIELD(0x1140, atk_param_ex, atk_param_ex_defend); // Outdated?
-  FIELD(0x1218, int, throw_invuln_time);
-  FIELD(0x1220, int, strike_invuln_time);
+  FIELD(0x768, atk_param, atk_param_hit);
+  FIELD(0x7A8, int, activation_range_x_max);
+  FIELD(0x7AC, int, activation_range_y_max);
+  FIELD(0x7B0, int, activation_range_x_min);
+  FIELD(0x7B4, int, activation_range_y_min);
+  FIELD(0x7B8, int, throw_range);
+  FIELD(0xBA8, atk_param_ex, atk_param_ex_normal);
+  FIELD(0xC6C, atk_param_ex, atk_param_ex_counter);
+  FIELD(0xD50, atk_param, atk_param_defend);
+  FIELD(0x1190, atk_param_ex, atk_param_ex_defend);
+  FIELD(0x126C, int, throw_invuln_time);
+  FIELD(0x1270, int, strike_invuln_time);
   // bbscript
-  FIELD(0x1288, bbscript::event_bitmask, event_handler_bitmask);
-  FIELD(0x12D8, char*, bbs_file);
-  FIELD(0x12E0, char*, script_base);
-  FIELD(0x12E8, char*, next_script_cmd);
-  FIELD(0x12F0, char*, first_script_cmd);
+  FIELD(0x12D8,bbscript::event_bitmask, event_handler_bitmask);
+  FIELD(0x1328, char*, bbs_file);
+  FIELD(0x1330, char*, script_base);
+  FIELD(0x1338, char*, next_script_cmd);
+  FIELD(0x1340, char*, first_script_cmd);
 
-  ARRAY_FIELD(0x12F8, char[32], sprite_name);
-  FIELD(0x1318, int, sprite_duration);
-  FIELD(0x1320, int, sprite_total_duration);
+  ARRAY_FIELD(0x1348, char[32], sprite_name);
+  FIELD(0x1368, int, sprite_duration);
+  FIELD(0x1370, int, sprite_total_duration);
   //    FIELD(0x3740, int, sprite_changes);
   //    ARRAY_FIELD(0x13bc, event_handler[(size_t)bbscript::event_type::MAX], event_handlers);
   //    ARRAY_FIELD(0x37a4, char[20], state_name); // m_CurActionName (old: 0x3628, 0x118 offset)
 
-  // m_ActionRequestInfo, Ghidra: 0x3674, 0x118 offset?)
-  // Ghidra + 0x118 = 0x378C (from state_name)
-  FIELD(0x38D4, ActionReqInfo, action_info);
-
-  // m_ActionRequestInfo, Ghidra: 0x36c4, 0x118 offset?)
-  // Ghidra + 0x118 = 0x37DC (from state_name)
-  FIELD(0x3924, ActionReqInfo, action_info_reg);
+  FIELD(0x3984, ActionReqInfo, action_info);
+  FIELD(0x39D4,ActionReqInfo, action_info_reg);
 
   bool is_active() const;
   bool is_pushbox_active() const;
@@ -750,21 +729,21 @@ enum PLATTACK_FLAG {
 class asw_player : public asw_entity {
 
 public:
-  FIELD(0x6320, int, enable_flag); // original: 0x6080 -> fixed: 0x60E0 (+0x060)
-  FIELD(0x632C, int, attack_flag); // original: 0x5F90 -> fixed: 0x60EC (+0x060)
-  FIELD(0x6340, int, blockstun); // original: 0x60A0 + 0x060 = 0x6100
-  FIELD(0x9B08, int, hitstun); // original: 0x9868 + 0x060 = 0x98C8
+  FIELD(0x6370, int, enable_flag);
+  FIELD(0x636C, int, attack_flag);
+  FIELD(0x6390, int, blockstun);
+  FIELD(0x9B58, int, hitstun);
 
-  FIELD(0x9BD8, int, pushboxYUpperAir);
-  FIELD(0x9BDC, int, pushboxYLowerAir);
+  FIELD(0x9C28, int, pushboxYUpperAir);
+  FIELD(0x9C2C, int, pushboxYLowerAir);
 
-  FIELD(0xC50C, ID_CMNACT, cur_cmn_action_id); // original: 0xC26C + 0x060 = 0xC2CC
-  FIELD(0xD248, int, slowdown_timer); // original: 0xCF9C + 0x060 = 0xCFFC
-  FIELD(0x10900, MoveDataCollection, move_datas);
+  FIELD(0xC55C, ID_CMNACT, cur_cmn_action_id);
+  FIELD(0xD298, int, slowdown_timer);
+  FIELD(0x109A0, MoveDataCollection, move_datas);
 
-  FIELD(0x10360, int, afro); // m_IsAfro Header: 0xed28, Offset: 0x508
-  FIELD(0x10398, int, afroW);
-  FIELD(0x1039C, int, afroH);
+  FIELD(0x103F0, int, afro); // m_IsAfro
+  FIELD(0x10428, int, afroW);
+  FIELD(0x1042C, int, afroH);
 
   int calc_advantage();
   bool is_in_hitstun() const;

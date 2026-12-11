@@ -36,17 +36,17 @@ asw_entity_pushbox_bottom_t asw_entity_pushbox_bottom;
 using asw_entity_get_pushbox_t = void (*)(const asw_entity*, int*, int*, int*, int*);
 asw_entity_get_pushbox_t asw_entity_get_pushbox;
 
-// BATTLE_CRollbackManager (see asw_rollback). RVAs are for the 2026-09-24 build.
-using rollback_ctor_t = asw_rollback *(*)(asw_rollback *, int);      // 0xBBFB50, ctor(maxFrame)
+// BATTLE_CRollbackManager (see asw_rollback). RVAs are for Steam build 27060441.
+using rollback_ctor_t = asw_rollback *(*)(asw_rollback *, int);      // ctor(maxFrame)
 using rollback_dtor_t = void (*)(asw_rollback *, unsigned int);      // vtable[0], scalar deleting dtor; flag 1 = free
-using rollback_save_backup_t = void (*)(asw_rollback *);              // 0xBD02B0
-using rollback_rollback_t = bool (*)(asw_rollback *);                 // 0xBCFE50
+using rollback_save_backup_t = void (*)(asw_rollback *);              // 0xBD1490
+using rollback_rollback_t = bool (*)(asw_rollback *);
 rollback_ctor_t rollback_ctor;
 rollback_save_backup_t rollback_save_backup;
 rollback_rollback_t rollback_rollback;
 using rollback_clear_cache_t = void (*)(asw_rollback *);
-rollback_clear_cache_t rollback_clear_psc_cache;  // 0xBC6A50 ClearPSCCache
-rollback_clear_cache_t rollback_clear_pawn_cache; // 0xBC6CB0 ClearPawnCache
+rollback_clear_cache_t rollback_clear_psc_cache;  // ClearPSCCache
+rollback_clear_cache_t rollback_clear_pawn_cache; // ClearPawnCache
 
 // &m_Replaybuffer[0].m_ReadHead
 char *replay_read_heads;
@@ -56,8 +56,9 @@ static void InitRewindFunctions() {
     rollback_ctor = reinterpret_cast<rollback_ctor_t>(sigscan::get().scan(
         "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x20\x45\x33\xF6\x48\x63\xEA\x4C\x8B\xF9\x4C\x8D\x61\x48\x48\x8D\x05",
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    // the `imul rsi, rax, 0x8760` immediate is SLOT_SIZE
     rollback_save_backup = reinterpret_cast<rollback_save_backup_t>(sigscan::get().scan(
-        "\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x8B\x41\x20\x48\x8B\xF9\xFF\xC0\x99\xF7\x79\x08\x89\x51\x20\x48\x63\xC2\x48\x69\xF0\x50\x87\x00\x00\x48\x03\x71\x10\xC6\x06\x00",
+        "\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x8B\x41\x20\x48\x8B\xF9\xFF\xC0\x99\xF7\x79\x08\x89\x51\x20\x48\x63\xC2\x48\x69\xF0\x60\x87\x00\x00\x48\x03\x71\x10\xC6\x06\x00",
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     rollback_rollback = reinterpret_cast<rollback_rollback_t>(sigscan::get().scan(
         "\x48\x89\x5C\x24\x18\x48\x89\x6C\x24\x20\x41\x56\x48\x83\xEC\x20\x8B\x81\xA8\x04\x00\x00\x48\x8B\xD9\x85\xC0\x0F\x8E\x00\x00\x00\x00\x01\x41\x38\x8D\x50\x01\xFF\x41\x3C\x44\x8B\x41\x08\x41\x3B\xC0",
@@ -170,13 +171,13 @@ bool asw_rollback::rollback() {
 }
 
 bool asw_rollback::slot_set(int index) const {
-  auto *slots = *reinterpret_cast<char *const *>(reinterpret_cast<const char *>(this) + 0x10);
+  const auto *slots = BackupData;
   if (!slots || index < 0 || index >= MaxBackupFrame) return false;
   return *reinterpret_cast<const bool *>(slots + index * SLOT_SIZE);
 }
 
 void asw_rollback::set_slot_flag(int index, bool set) {
-  auto *slots = *reinterpret_cast<char **>(reinterpret_cast<char *>(this) + 0x10);
+  auto *slots = BackupData;
   if (!slots || index < 0 || index >= MaxBackupFrame) return;
   *reinterpret_cast<bool *>(slots + index * SLOT_SIZE) = set;
 }

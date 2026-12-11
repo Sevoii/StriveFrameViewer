@@ -14,7 +14,7 @@ namespace bbscript {
     using get_action_addr_t = char*(*)(char* obj, char* action_name[32], int* out_index);
     get_action_addr_t get_action_addr;
 
-    using get_operand_value_t = char*(*)(char* obj, char* operand);
+    using get_operand_value_t = int(*)(char* obj, char* operand);
     get_operand_value_t get_operand_value;
 
 	void BBSInitializeFunctions()
@@ -22,7 +22,7 @@ namespace bbscript {
 		instruction_sizes = reinterpret_cast<short*>(sigscan::get().scan("\x24\x00\x04\x00\x28\x00", "xxxxxx"));
 		get_func_addr = reinterpret_cast<get_func_addr_t>(sigscan::get().scan("\x8D\x3C\x2E\xD1\xFF", "xxxxx") - 0x40);
 		get_action_addr = reinterpret_cast<get_action_addr_t>(sigscan::get().scan("\x0F\x11\x4C\x24\x38\x0F\x85\x00\x00\x00\x00", "xxxxxxx????") - 0x33);
-		get_operand_value = reinterpret_cast<get_operand_value_t>(sigscan::get().scan("\x40\x55\x48\x83\xEC\x30\x83\x3A\x00", "xxxxxxxxx"));
+		get_operand_value = reinterpret_cast<get_operand_value_t>(sigscan::get().scan("\x41\x56\x48\x83\xEC\x30\x83\x3A\x00\x4C\x8B\xF1\x75\x0A\x8B\x42\x04\x48\x83\xC4\x30\x41\x5E\xC3", "xxxxxxxxxxxxxxxxxxxxxxxx"));
 	}
 
 	void code_pointer::read_script()

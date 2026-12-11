@@ -132,7 +132,7 @@ bool ReplayRewind::ensureInstance(AREDGameState_Battle *GameState) {
   owner = GameState;
   invalidate();
 
-  const auto per_slot = asw_rollback::SLOT_SIZE + 0x1848 + store->ObjVectorBufferSize + store->CharVectorBufferSize;
+  const auto per_slot = asw_rollback::SLOT_SIZE + asw_rollback::SLOT_AUX_SIZE + store->ObjVectorBufferSize + store->CharVectorBufferSize;
   send<LogLevel::Verbose>(STR("[rewind] manager created: {} slots (round start + {} keyframes), ~{} KB per slot, ~{} MB total\n"),
                           SLOTS, KEYFRAMES, per_slot / 1024, per_slot * SLOTS / (1024 * 1024));
   return true;
