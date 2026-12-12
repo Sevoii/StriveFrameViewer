@@ -14,7 +14,7 @@ namespace LogLevel = RC::LogLevel;
 
 bool ReplayRewind::saveSlot(int slot, const FrameMeta &m) {
   // SaveBackup writes slot (Current + 1) % Max
-  int before = (slot + SLOTS - 1) % SLOTS; // non-const: FIELD setters take T&
+  int before = (slot + TOTAL_SLOTS - 1) % TOTAL_SLOTS; // non-const: FIELD setters take T&
   store->CurrentBackupDataIndex = before;
   // SaveBackup has a per-tick save cap that the engine only resets on the network path; keep it from latching
   store->InputSameFrames = 0;
@@ -33,7 +33,7 @@ bool ReplayRewind::restoreSlot(int slot, int frames_back) {
   // Rollback() restores slot Current - RollbackFrame and clears bSet on every slot after it up to Current. Point
   // Current at the slot right after the target with RollbackFrame 1, so only that one flag is touched, and put it
   // back afterwards (the data itself is only read).
-  const int next = (slot + 1) % SLOTS;
+  const int next = (slot + 1) % TOTAL_SLOTS;
   const bool next_set = store->slot_set(next);
   int current = next; // non-const: FIELD setters take T&
   store->CurrentBackupDataIndex = current;
@@ -83,6 +83,7 @@ void ReplayRewind::invalidate() {
   forward_stalls = 0;
   wall_breaks = 0;
   last_box = -1;
+  diverged = false;
 }
 
 void ReplayRewind::trackWallBreaks(AREDGameState_Battle *GameState, int frame) {
@@ -117,13 +118,13 @@ bool ReplayRewind::ensureInstance(AREDGameState_Battle *GameState) {
   if (owner) return true;
   if (disabled || !asw_rollback::owned_available() || !replay_peer::get(0)) return false;
 
-  store = asw_rollback::create_owned(SLOTS);
+  store = asw_rollback::create_owned(TOTAL_SLOTS);
   if (!store) {
     disable(STR("could not create rollback manager"));
     return false;
   }
   // sanity check the constructor did what the source says before trusting the layout
-  if (store->MaxBackupFrame != SLOTS || store->ObjVectorBufferSize == 0 || store->CharVectorBufferSize == 0) {
+  if (store->MaxBackupFrame != TOTAL_SLOTS || store->ObjVectorBufferSize == 0 || store->CharVectorBufferSize == 0) {
     send<LogLevel::Warning>(STR("[rewind] unexpected manager layout: max {} obj {} char {}\n"), store->MaxBackupFrame,
                             store->ObjVectorBufferSize, store->CharVectorBufferSize);
     disable(STR("rollback manager layout mismatch"));
@@ -133,8 +134,8 @@ bool ReplayRewind::ensureInstance(AREDGameState_Battle *GameState) {
   invalidate();
 
   const auto per_slot = asw_rollback::SLOT_SIZE + asw_rollback::SLOT_AUX_SIZE + store->ObjVectorBufferSize + store->CharVectorBufferSize;
-  send<LogLevel::Verbose>(STR("[rewind] manager created: {} slots (round start + {} keyframes), ~{} KB per slot, ~{} MB total\n"),
-                          SLOTS, KEYFRAMES, per_slot / 1024, per_slot * SLOTS / (1024 * 1024));
+  send<LogLevel::Verbose>(STR("[rewind] manager created: {} slots (round start + {} keyframes + takeover save), ~{} KB per slot, ~{} MB total\n"),
+                          TOTAL_SLOTS, KEYFRAMES, per_slot / 1024, per_slot * TOTAL_SLOTS / (1024 * 1024));
   return true;
 }
 
@@ -173,6 +174,15 @@ void ReplayRewind::afterUpdate(AREDGameState_Battle *GameState) {
   }
   if (reading == 0) {
     disable(STR("no replay key stream is being read"));
+    return;
+  }
+
+  // a frame simulated with a controlled side is off the replay's timeline; keep the snapshots on it
+  if (controlled) diverged = true;
+  if (diverged) {
+    for (int i = 0; i < replay_peer::COUNT; ++i) last_heads[i] = next.heads[i];
+    last_frame = frame;
+    if (forward_target >= 0 && frame >= forward_target) forward_target = -1;
     return;
   }
 
@@ -217,12 +227,10 @@ bool ReplayRewind::seek(int frames) {
   }
 
   // Back: newest snapshot at or before target - 1, falling back to the round start
-  int keep = 0; // keyframes that stay (the chosen one and older)
   int slot = START_SLOT;
   for (int i = 0; i < key_count; ++i) {
     if (meta[keySlot(i)].game_frame <= target - 1) {
       slot = keySlot(i);
-      keep = key_count - i;
       break;
     }
   }
@@ -233,17 +241,31 @@ bool ReplayRewind::seek(int frames) {
     return false;
   }
 
+  dropKeyframesAfter(m.game_frame);
+  adoptRestored(m); // keyframes are never diverged: this is back on the replay
+  // A keyframe is close enough: land on it (one simulated frame draws it). Only the round-start fallback simulates
+  // up to the target, since it can be far from it.
+  startForward(slot == START_SLOT ? target : m.game_frame + 1);
+  return true;
+}
+
+void ReplayRewind::dropKeyframesAfter(int frame) {
+  int drop = 0;
+  while (drop < key_count && meta[keySlot(drop)].game_frame > frame) {
+    meta[keySlot(drop)].valid = false;
+    ++drop;
+  }
+  key_count -= drop;
+  key_head = key_count > 0 ? (key_head - drop + KEYFRAMES) % KEYFRAMES : KEYFRAMES - 1;
+}
+
+void ReplayRewind::adoptRestored(const FrameMeta &m) {
   // put the replay readers back where they were at that frame
   for (int i = 0; i < replay_peer::COUNT; ++i) {
     replay_head head = m.heads[i]; // copy: FIELD setters take T&
     replay_peer::get(i)->ReadHead = head;
     last_heads[i] = m.heads[i];
   }
-
-  // keyframes newer than the restored one are in the future now: drop them, re-simulating saves them again
-  for (int i = 0; i < key_count - keep; ++i) meta[keySlot(i)].valid = false;
-  key_head = keep > 0 ? slot - 1 : KEYFRAMES - 1;
-  key_count = keep;
 
   auto *engine = asw_engine::get();
   if (engine && engine->GameFrame != m.game_frame) {
@@ -253,9 +275,46 @@ bool ReplayRewind::seek(int frames) {
   resyncStage(m);
   wall_breaks = m.wall_breaks;
   last_box = m.box;
-  // A keyframe is close enough: land on it (one simulated frame draws it). Only the round-start fallback simulates
-  // up to the target, since it can be far from it.
-  startForward(slot == START_SLOT ? target : m.game_frame + 1);
+  diverged = m.diverged;
+}
+
+bool ReplayRewind::saveUser(AREDGameState_Battle *GameState) {
+  auto *engine = asw_engine::get();
+  if (!engine || forwardPending() || !ensureInstance(GameState) || last_frame < 0) return false;
+
+  FrameMeta m;
+  m.game_frame = engine->GameFrame;
+  m.wall_breaks = wall_breaks;
+  m.box = last_box;
+  m.diverged = diverged;
+  for (int i = 0; i < replay_peer::COUNT; ++i) m.heads[i] = replay_peer::get(i)->ReadHead;
+
+  if (!saveSlot(USER_SLOT, m)) {
+    disable(STR("SaveBackup did not fill the takeover slot"));
+    return false;
+  }
+  send<LogLevel::Verbose>(STR("[takeover] saved frame {}{}\n"), m.game_frame, m.diverged ? STR(" (diverged)") : STR(""));
+  return true;
+}
+
+bool ReplayRewind::loadUser() {
+  if (!owner || !meta[USER_SLOT].valid) return false;
+
+  const FrameMeta m = meta[USER_SLOT];
+  // the engine's cleanup wants a positive distance; a save ahead of the current frame still restores fine
+  const int frames_back = (std::max)(1, last_frame - m.game_frame);
+  if (!restoreSlot(USER_SLOT, frames_back)) {
+    disable(STR("Rollback did not restore the takeover slot"));
+    return false;
+  }
+
+  dropKeyframesAfter(m.game_frame);
+  adoptRestored(m);
+  forward_target = -1;
+  forward_stalls = 0;
+  // one simulated frame draws the restored state (also when paused)
+  startForward(m.game_frame + 1);
+  send<LogLevel::Verbose>(STR("[takeover] loaded frame {}\n"), m.game_frame);
   return true;
 }
 

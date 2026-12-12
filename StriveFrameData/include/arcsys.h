@@ -49,6 +49,9 @@ class UREDGameCommon : public RC::Unreal::UObject {
 public:
   // TEnumAsByte<GAME_MODE> m_GameMode; UREDGameCommon::GetGameMode() is just `movzx eax, byte [rcx+2F0h]; ret`
   FIELD(0x2F0, uint8_t, GameMode);
+  // PAD_ID of the main controller (the one driving menus). Read as `movzx r13d, byte [GameCommon+2F3h]` right before
+  // a GameKeyToRecFlag call in the game's own input code (RVA 0xCB3D11, Dec 2026 patch).
+  FIELD(0x2F3, uint8_t, MainQuadrant);
 };
 
 class UWorld : public RC::Unreal::UObject {
@@ -256,6 +259,8 @@ public:
   unsigned short m_RecFlgTime[30]; // 0x40
   unsigned short m_CurIndex; // 0x7C
 };
+// the battle indexes engine->inputs with `imul rax, rcx, 0x7E` (RVA 0xBAF62C), index = side * 3 + team member
+static_assert(sizeof(asw_inputs) == 0x7E);
 
 // Used by the shared GG/BB/DBFZ engine code
 class asw_engine {

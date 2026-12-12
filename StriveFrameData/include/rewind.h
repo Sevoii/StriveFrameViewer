@@ -11,6 +11,11 @@
   with the replay key-stream read heads. A snapshot is ~2.5-2.7 MB. Slots:
     slot 0:       the first frame of the round, kept for the whole round
     slots 1..30:  a ring of keyframes, one every KEYFRAME_INTERVAL frames (the last 30 s), oldest overwritten
+    slot 31:      the user save (replay takeover, F6/F9), kept until the round ends
+
+  Takeover: once a side is controlled the battle no longer matches the replay ("diverged"). No keyframes are saved
+  while diverged, so every keyframe and the round start stay on the replay's real timeline, and restoring any of
+  them (a back seek, or loading a user save made before diverging) puts the battle back on it.
 
   Every seek ends by simulating forward:
     back:    restore the newest keyframe before the target and drop every keyframe newer than it, then simulate one
@@ -37,6 +42,8 @@ public:
   static constexpr int KEYFRAME_INTERVAL = 60;  // one keyframe per second
   static constexpr int SLOTS = 1 + KEYFRAMES;   // + the round start
   static constexpr int START_SLOT = 0;
+  static constexpr int USER_SLOT = SLOTS;       // replay takeover save
+  static constexpr int TOTAL_SLOTS = SLOTS + 1;
   static constexpr int MAX_FORWARD_FRAMES = 100 * 60; // frames simulated in one tick while seeking (a full round)
 
   // drop the snapshot buffer (frees memory)
@@ -48,6 +55,17 @@ public:
   // Seek `frames` frames from the current position (negative = back), relative to where a seek in progress will
   // end. Clamped to the round start. Returns true if a seek was started.
   bool seek(int frames);
+
+  // Replay takeover. setControlled(true) marks the battle as diverged from the replay from the next simulated frame.
+  void setControlled(bool controlled) { this->controlled = controlled; }
+  // Save the current frame to the user slot. Call before UpdateBattle, not while a seek is running.
+  bool saveUser(AREDGameState_Battle *GameState);
+  // Restore the user slot (and the replay read heads saved with it). Returns false if there is no save this round.
+  bool loadUser();
+  bool hasUserSave() const { return meta[USER_SLOT].valid; }
+  int userSaveFrame() const { return meta[USER_SLOT].valid ? meta[USER_SLOT].game_frame : -1; }
+  bool isDiverged() const { return diverged; }
+  bool ready() const { return owner != nullptr && last_frame >= 0; }
 
   bool forwardPending() const { return forward_target >= 0 && last_frame >= 0 && last_frame < forward_target; }
   // around orig_UpdateBattle on a tick that is allowed to simulate: arms the extra frames, then puts the game's
@@ -61,6 +79,7 @@ private:
     int game_frame = 0;
     int wall_breaks = 0; // wall breaks this round before this frame
     int box = -1;        // stage box at this frame
+    bool diverged = false; // saved after a takeover changed the battle (user slot only)
     replay_head heads[replay_peer::COUNT] = {};
   };
 
@@ -76,9 +95,13 @@ private:
   // where the replay will be once a seek in progress finishes
   int position() const { return forwardPending() ? forward_target : last_frame; }
   void startForward(int target);
+  // keyframes newer than `frame` are in the future after a restore: drop them, re-simulating saves them again
+  void dropKeyframesAfter(int frame);
+  // put the battle-side bookkeeping back to a restored slot's frame
+  void adoptRestored(const FrameMeta &m);
 
   asw_rollback *store = nullptr;
-  FrameMeta meta[SLOTS];
+  FrameMeta meta[TOTAL_SLOTS];
   int key_head = KEYFRAMES - 1; // ring position of the newest keyframe
   int key_count = 0;
 
@@ -86,6 +109,8 @@ private:
   int last_frame = -1;
   replay_head last_heads[replay_peer::COUNT] = {};
   bool disabled = false;
+  bool controlled = false; // a takeover side is set
+  bool diverged = false;   // the battle has left the replay's timeline
   int mismatch_logs = 0;
 
   // Wall breaks: the stage blueprint swaps background/assets per box from level events that snapshots do not hold,
