@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Situation Library</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>Situation Library</h1>
+  <input id="search" type="search" placeholder="Search names, notes and tags" aria-label="Search situations">
+  <select id="filter-you" aria-label="Your character"></select>
+  <select id="filter-opp" aria-label="Opponent"></select>
+  <label class="button" id="import-label">Import zip<input id="import" type="file" accept=".zip" hidden></label>
+</header>
+
+<div class="layout">
+  <nav class="side" aria-label="Library">
+    <div class="side-tabs" role="tablist">
+      <button role="tab" id="tab-situations" aria-selected="true">Situations</button>
+      <button role="tab" id="tab-decks" aria-selected="false">Decks</button>
+    </div>
+    <div id="side-list" class="side-list"></div>
+    <p id="library-path" class="library-path"></p>
+  </nav>
+
+  <main id="main" class="main">
+    <div class="empty" id="empty">
+      <h2>Pick a situation</h2>
+      <p>Tag moments in game with T, then they show up here, grouped by matchup.</p>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<template id="tpl-situation">
+  <section class="detail">
+    <div class="title-row">
+      <input class="name" aria-label="Name">
+      <div class="title-actions">
+        <a class="button" data-export>Export zip</a>
+        <button class="button quiet" data-delete>Delete</button>
+      </div>
+    </div>
+    <p class="facts" data-facts></p>
+    <p class="warn" data-warn hidden></p>
+
+    <div class="fields">
+      <label class="field">Notes<textarea data-notes rows="3" placeholder="What to look for, what to try"></textarea></label>
+      <div class="field-col">
+        <label class="field">Tags<input data-tags placeholder="oki, corner"></label>
+        <label class="field">After the opponent's script
+          <select data-then>
+            <option value="idle">Idle</option>
+            <option value="block">Stand block</option>
+            <option value="crouch_block">Crouch block</option>
+            <option value="dummy">Training dummy settings</option>
+          </select>
+        </label>
+        <fieldset class="field decks-field"><legend>In decks</legend><div data-deck-checks></div></fieldset>
+      </div>
+    </div>
+    <div class="save-row"><button class="button primary" data-save-meta disabled>Save details</button><span data-meta-state></span></div>
+
+    <div class="scripts">
+      <div class="script-tabs" role="tablist" data-script-tabs></div>
+      <div class="timeline-wrap">
+        <canvas class="timeline" data-timeline tabindex="0" aria-label="Input timeline: drag to select frames, then type a direction 1-9 or a button letter"></canvas>
+      </div>
+      <div class="timeline-tools" data-tools>
+        <button class="button small" data-insert>Insert frame</button>
+        <button class="button small" data-remove>Remove frames</button>
+        <button class="button small" data-trim>Trim after selection</button>
+        <button class="button small" data-undo>Undo</button>
+        <span class="hint" data-hint></span>
+      </div>
+      <textarea class="script-text" data-text spellcheck="false" aria-label="Eddienput script"></textarea>
+      <div class="save-row">
+        <button class="button primary" data-save-script disabled>Save script</button>
+        <button class="button quiet" data-revert disabled>Revert</button>
+        <span class="parse" data-parse></span>
+      </div>
+    </div>
+
+    <div class="reps">
+      <h3>Recent reps</h3>
+      <table data-reps><thead><tr><th>When</th><th>Played</th><th>Ended by</th><th>Drift</th><th>Mixup picks</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+</template>
+
+<template id="tpl-deck">
+  <section class="detail">
+    <div class="title-row">
+      <input class="name" aria-label="Deck name">
+      <div class="title-actions"><button class="button quiet" data-delete>Delete deck</button></div>
+    </div>
+    <p class="facts">In game, the L panel shows a deck's situations for the loaded matchup, in this order. Left/Right switch decks.</p>
+    <ol class="deck-items" data-items></ol>
+    <div class="save-row"><button class="button primary" data-save>Save deck</button><span data-state></span></div>
+    <h3>Add situations</h3>
+    <ul class="deck-add" data-add></ul>
+  </section>
+</template>
+
+<script src="eddie.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

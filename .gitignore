@@ -9,3 +9,12 @@ Packages/
 .idea
 .vs
 .vscode
+
+# companion app: local library path and Python cache
+tools/companion/companion_config.json
+__pycache__/
+*.pyc
+
+# game output, if a library or dump ever gets copied into the repo
+StriveFrameViewer_library/
+StriveFrameViewer_dumps/

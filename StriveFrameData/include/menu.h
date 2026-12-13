@@ -44,6 +44,7 @@ public:
 
   void update(PressedKeys data);
   void draw();
+  bool showing() const { return is_showing; }
 
   bool barEnabled() const;
   bool hitboxEnabled() const;

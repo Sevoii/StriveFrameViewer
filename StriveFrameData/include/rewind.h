@@ -67,6 +67,10 @@ public:
   bool isDiverged() const { return diverged; }
   bool ready() const { return owner != nullptr && last_frame >= 0; }
 
+  // Debug (Phase 1 slot diagnostic): write the round-start slot, and the takeover save if there is one, to disk
+  // with a census of the addresses inside them (slot_diag.h). Returns the number of slots written.
+  int diagnose();
+
   bool forwardPending() const { return forward_target >= 0 && last_frame >= 0 && last_frame < forward_target; }
   // around orig_UpdateBattle on a tick that is allowed to simulate: arms the extra frames, then puts the game's
   // rollback manager fields back

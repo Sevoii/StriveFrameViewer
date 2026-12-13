@@ -1,5 +1,6 @@
 #include "rewind.h"
 #include "stage_sync.h"
+#include "slot_diag.h"
 
 #include <DynamicOutput/Output.hpp>
 #include <UnrealDef.hpp>
@@ -316,6 +317,17 @@ bool ReplayRewind::loadUser() {
   startForward(m.game_frame + 1);
   send<LogLevel::Verbose>(STR("[takeover] loaded frame {}\n"), m.game_frame);
   return true;
+}
+
+int ReplayRewind::diagnose() {
+  if (!store || !meta[START_SLOT].valid) {
+    send<LogLevel::Warning>(STR("[slotdiag] no round-start snapshot yet\n"));
+    return 0;
+  }
+  int written = 0;
+  if (slotdiag::dump(store, START_SLOT, meta[START_SLOT].game_frame, "start")) ++written;
+  if (meta[USER_SLOT].valid && slotdiag::dump(store, USER_SLOT, meta[USER_SLOT].game_frame, "user")) ++written;
+  return written;
 }
 
 void ReplayRewind::beginForwardTick(AREDGameState_Battle *GameState) {

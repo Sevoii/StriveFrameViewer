@@ -9,6 +9,11 @@
 #include "rewind.h"
 #include "sigscan.h"
 #include "takeover.h"
+#include "framedump.h"
+#include "dummy_script.h"
+#include "action_set.h"
+#include "situation.h"
+#include "object_dump.h"
 #include <chrono>
 #include <format>
 #include <string>
@@ -115,7 +120,7 @@ public:
 
 class Keybinds {
 public:
-  static const int BUTTON_COUNT = 17;
+  static const int BUTTON_COUNT = 31;
 
   int TOGGLE_FRAMEBAR_BUTTON = VK_F1;
   int TOGGLE_HITBOX_BUTTON = VK_F2;
@@ -140,9 +145,44 @@ public:
   int TAKEOVER_P2_BUTTON = VK_F8;
   int TAKEOVER_LOAD_BUTTON = VK_F9;
 
+  // per-frame recorder (training and replay)
+  int RECORD_BUTTON = VK_F10;
+
+  // scripted dummy (training mode only): record P1, play it on P2
+  int SCRIPT_RECORD_BUTTON = 'O';
+  int SCRIPT_PLAY_BUTTON = 'P';
+
+  // slot diagnostic (replay mode only, Phase 1 debug)
+  int SLOT_DIAG_BUTTON = 'U';
+
+  // method D test (training mode only, Phase 1 debug): apply StriveFrameViewer_dumps/action_test.txt
+  int ACTION_TEST_BUTTON = 'J';
+  // method D prototype (training mode only): rebuild a recorder row from StriveFrameViewer_dumps/rebuild.txt
+  int REBUILD_BUTTON = 'K';
+
+  // Situation Library (situation.h): T tag start/end, Y switch your side (training and replay);
+  // L load next situation, H close it, F9 reset the rep (training only; F9 is takeover load in replays)
+  int TAG_BUTTON = 'T';
+  int YOU_SIDE_BUTTON = 'Y';
+  int SITUATION_LOAD_BUTTON = 'L';
+  int SITUATION_CLOSE_BUTTON = 'H';
+  int TAKEOVER_MARK_BUTTON = 'I'; // while tagging: you take over here
+  int REVEAL_BUTTON = 'V';        // training: reveal which mixup option came up after each rep
+
+  // debug (training mode only): dump the training objects' properties, to find the training options by name
+  int OBJECT_DUMP_BUTTON = 'G';
+
+  // library overlay (training mode): Enter loads the highlighted situation (Up/Down are the menu keys above)
+  int LIBRARY_SELECT_BUTTON = VK_RETURN;
+
   int buttons[BUTTON_COUNT] = {TOGGLE_FRAMEBAR_BUTTON, TOGGLE_HITBOX_BUTTON, PAUSE_BUTTON, ADVANCE_BUTTON, TOGGLE_MENU_BUTTON, MENU_UP_BUTTON, MENU_DOWN_BUTTON, MENU_LEFT_BUTTON, MENU_RIGHT_BUTTON,
                                SEEK_BACK_LONG_BUTTON, SEEK_BACK_SHORT_BUTTON, SEEK_FORWARD_SHORT_BUTTON, SEEK_FORWARD_LONG_BUTTON,
-                               TAKEOVER_SAVE_BUTTON, TAKEOVER_P1_BUTTON, TAKEOVER_P2_BUTTON, TAKEOVER_LOAD_BUTTON};
+                               TAKEOVER_SAVE_BUTTON, TAKEOVER_P1_BUTTON, TAKEOVER_P2_BUTTON, TAKEOVER_LOAD_BUTTON,
+                               RECORD_BUTTON,
+                               SCRIPT_RECORD_BUTTON, SCRIPT_PLAY_BUTTON,
+                               SLOT_DIAG_BUTTON, ACTION_TEST_BUTTON, REBUILD_BUTTON,
+                               TAG_BUTTON, YOU_SIDE_BUTTON, SITUATION_LOAD_BUTTON, SITUATION_CLOSE_BUTTON,
+                               OBJECT_DUMP_BUTTON, LIBRARY_SELECT_BUTTON, TAKEOVER_MARK_BUTTON, REVEAL_BUTTON};
 
   // seek distance in frames (60/s, negative = back) requested this tick, 0 if none; the last listed bind wins
   int seekFrames() {
@@ -330,6 +370,68 @@ void handleTakeoverKeys(AREDGameState_Battle *GameState, const TakeoverKeys &key
   }
 }
 
+void drawRecordingStatus() {
+  if (!framedump::recording()) return;
+  static DrawContext ctx(0.0, 0.0);
+  ctx.update();
+  const std::wstring line = std::format(L"REC  {} frames   [F10 stop]", framedump::rowsWritten());
+  ctx.drawOutlinedText(60, 370, Unreal::FString(line.c_str()), 1.4);
+}
+
+void drawScriptStatus() {
+  if (getGameMode() != GAME_MODE_TRAINING) return;
+  std::wstring line;
+  if (dummyscript::recording()) line = std::format(L"SCRIPT REC P1  {} frames   [O stop]", dummyscript::scriptFrames());
+  else if (dummyscript::playing()) line = std::format(L"SCRIPT PLAY P2  {} / {}   [P stop]", dummyscript::playFrame() + 1, dummyscript::scriptFrames());
+  else if (dummyscript::scriptFrames() > 0) line = std::format(L"SCRIPT  {} frames ready   [P play on P2   O re-record]", dummyscript::scriptFrames());
+  else return;
+  static DrawContext ctx(0.0, 0.0);
+  ctx.update();
+  ctx.drawOutlinedText(60, 520, Unreal::FString(line.c_str()), 1.4);
+}
+
+void drawSituationStatus() {
+  const GAME_MODE mode = getGameMode();
+  if (mode != GAME_MODE_TRAINING && mode != GAME_MODE_REPLAY) return;
+  const std::wstring line = situation::statusLine();
+  if (line.empty()) return;
+  static DrawContext ctx(0.0, 0.0);
+  ctx.update();
+  ctx.drawOutlinedText(60, 570, Unreal::FString(line.c_str()), 1.4);
+}
+
+// Library overlay (training mode): a centred panel listing the situations for the loaded matchup
+void drawLibrary() {
+  if (getGameMode() != GAME_MODE_TRAINING) return;
+  const auto view = situation::libraryView();
+  if (view.title.empty()) return;
+  static DrawContext ctx(0.5, 0.5); // centre origin, like the F5 menu
+  ctx.update();
+  constexpr int WIDTH = 2400, PAD = 30, ROW = 64;
+  const int height = 2 * PAD + static_cast<int>(view.rows.size() + 2) * ROW;
+  const int left = -WIDTH / 2, top = -height / 2;
+  ctx.drawRect(left, top, WIDTH, height, FLinearColor{0.1f, 0.1f, 0.1f, 0.85f});
+  ctx.drawOutlinedText(left + PAD, top + PAD, Unreal::FString(view.title.c_str()), 1.6);
+  for (size_t i = 0; i < view.rows.size(); ++i) {
+    const int y = top + PAD + static_cast<int>(i + 1) * ROW;
+    if (static_cast<int>(i) == view.cursor) {
+      ctx.drawRect(left + PAD / 2, y - 4, WIDTH - PAD, ROW - 8, view.rows[i].broken ? FLinearColor{0.35f, 0.35f, 0.35f, 1.0f} : FLinearColor{0.5f, 0.0f, 0.0f, 1.0f});
+    }
+    ctx.drawOutlinedText(left + PAD, y, Unreal::FString(view.rows[i].text.c_str()), 1.4);
+  }
+  const int footer_y = top + PAD + static_cast<int>(view.rows.size() + 1) * ROW;
+  ctx.drawOutlinedText(left + PAD, footer_y, Unreal::FString(view.footer.c_str()), 1.2);
+}
+
+// the notice line in training mode (drawTakeoverStatus only draws in replays)
+void drawTrainingNotice() {
+  if (getGameMode() != GAME_MODE_TRAINING) return;
+  if (std::chrono::steady_clock::now() >= takeover_notice_until) return;
+  static DrawContext ctx(0.0, 0.0);
+  ctx.update();
+  ctx.drawOutlinedText(60, 470, Unreal::FString(takeover_notice.c_str()), 1.4);
+}
+
 void drawTakeoverStatus() {
   if (getGameMode() != GAME_MODE_REPLAY) return;
   const bool notice = std::chrono::steady_clock::now() < takeover_notice_until;
@@ -369,6 +471,10 @@ void hook_MatchStart(AREDGameState_Battle *GameState) {
   pause_manager.reset();
   replay_rewind.invalidate();
   stopTakeover();
+  framedump::stop();
+  dummyscript::stop();
+  actionset::stopPlayback();
+  situation::stop();
   BindWatcherI::clearInputs();
 
   orig_MatchStart(GameState);
@@ -388,6 +494,11 @@ void hook_AHUDPostRender(void *hud) {
     if (menu.hitboxEnabled()) drawAllBoxes();
     if (menu.barEnabled()) the_bar.draw();
     drawTakeoverStatus();
+    drawRecordingStatus();
+    drawScriptStatus();
+    drawSituationStatus();
+    drawLibrary();
+    drawTrainingNotice();
   }
 
   orig_AHUDPostRender(hud);
@@ -405,7 +516,11 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
     // drop keys pressed outside the supported modes so they do not fire on the next battle
     BindWatcherI::clearInputs();
     stopTakeover();
+    framedump::stop();
     takeover::setPlaybackAllowed(false);
+    dummyscript::setAllowed(false);
+    actionset::stopPlayback();
+    situation::stop();
     orig_UpdateBattle(GameState, DeltaTime);
     return;
   }
@@ -432,7 +547,65 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
       keybindings.getButtonState(keybindings.TAKEOVER_P1_BUTTON),
       keybindings.getButtonState(keybindings.TAKEOVER_P2_BUTTON),
       keybindings.getButtonState(keybindings.TAKEOVER_LOAD_BUTTON)};
+  const bool record_pressed = keybindings.getButtonState(keybindings.RECORD_BUTTON);
+  const bool script_record_pressed = keybindings.getButtonState(keybindings.SCRIPT_RECORD_BUTTON);
+  const bool script_play_pressed = keybindings.getButtonState(keybindings.SCRIPT_PLAY_BUTTON);
+  const bool slot_diag_pressed = keybindings.getButtonState(keybindings.SLOT_DIAG_BUTTON);
+  const bool action_test_pressed = keybindings.getButtonState(keybindings.ACTION_TEST_BUTTON);
+  const bool rebuild_pressed = keybindings.getButtonState(keybindings.REBUILD_BUTTON);
+  const bool tag_pressed = keybindings.getButtonState(keybindings.TAG_BUTTON);
+  const bool takeover_mark_pressed = keybindings.getButtonState(keybindings.TAKEOVER_MARK_BUTTON);
+  const bool you_side_pressed = keybindings.getButtonState(keybindings.YOU_SIDE_BUTTON);
+  const bool situation_load_pressed = keybindings.getButtonState(keybindings.SITUATION_LOAD_BUTTON);
+  const bool situation_close_pressed = keybindings.getButtonState(keybindings.SITUATION_CLOSE_BUTTON);
+  const bool object_dump_pressed = keybindings.getButtonState(keybindings.OBJECT_DUMP_BUTTON);
+  const bool library_select_pressed = keybindings.getButtonState(keybindings.LIBRARY_SELECT_BUTTON);
+  const bool menu_up_pressed = keybindings.getButtonState(keybindings.MENU_UP_BUTTON);
+  const bool menu_down_pressed = keybindings.getButtonState(keybindings.MENU_DOWN_BUTTON);
+  const bool menu_left_pressed = keybindings.getButtonState(keybindings.MENU_LEFT_BUTTON);
+  const bool menu_right_pressed = keybindings.getButtonState(keybindings.MENU_RIGHT_BUTTON);
+  const bool reveal_pressed = keybindings.getButtonState(keybindings.REVEAL_BUTTON);
   keybindings.resetButtons();
+
+  if (record_pressed) framedump::toggle(GameState);
+
+  dummyscript::setAllowed(getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle);
+  if (script_record_pressed) dummyscript::toggleRecord();
+  if (script_play_pressed) dummyscript::togglePlay();
+  if (action_test_pressed && getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle) {
+    takeoverNotice(actionset::debugFromFile());
+  }
+  const bool offline_training = getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle;
+  if (rebuild_pressed && offline_training) {
+    situation::close(); // K replaces whatever situation was playing
+    takeoverNotice(actionset::rebuildFromFile());
+  }
+
+  // Situation Library: tag in training or offline replays, drill in training
+  const bool situation_mode = (getGameMode() == GAME_MODE_TRAINING || getGameMode() == GAME_MODE_REPLAY) && !GameState->bNetworkBattle;
+  if (situation_mode) {
+    if (tag_pressed) situation::toggleTag();
+    if (takeover_mark_pressed) situation::markTakeover();
+    if (you_side_pressed) situation::toggleYouSide();
+  }
+  if (offline_training) {
+    situation::beforeTick();
+    if (situation_load_pressed) {
+      if (auto text = situation::toggleLibrary(); !text.empty()) takeoverNotice(text);
+    }
+    // the open library takes Up / Down / Enter, unless the F5 menu is open (it uses the same arrows)
+    if (situation::libraryOpen() && !ModMenu::instance().showing()) {
+      if (auto text = situation::libraryKeys(menu_up_pressed, menu_down_pressed, menu_left_pressed, menu_right_pressed,
+                                                library_select_pressed); !text.empty()) takeoverNotice(text);
+    }
+    if (takeover_keys.load) takeoverNotice(situation::reset());
+    if (object_dump_pressed) takeoverNotice(objectdump::dumpTrainingObjects());
+    if (reveal_pressed) takeoverNotice(situation::toggleReveal());
+    if (situation_close_pressed) {
+      if (auto text = situation::close(); !text.empty()) takeoverNotice(text);
+    }
+  }
+  if (auto text = situation::pollNotice(); !text.empty()) takeoverNotice(text);
 
   checkRoundEvents(GameState);
 
@@ -445,6 +618,15 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
     auto *replay = GameState->ReplayManager;
 
     handleTakeoverKeys(GameState, takeover_keys);
+
+    if (slot_diag_pressed) {
+      if (replay_rewind.forwardPending()) takeoverNotice(L"Wait for the seek to finish before dumping slots");
+      else {
+        const int written = replay_rewind.diagnose();
+        takeoverNotice(written > 0 ? std::format(L"Slot diagnostic: {} slot(s) written to StriveFrameViewer_dumps", written)
+                                   : L"Slot diagnostic: nothing to dump yet (see UE4SS.log)");
+      }
+    }
 
     // this tick simulates unless the replay's own pause or the mod pause (written by UpdatePauseState) holds it
     const bool simulating = !replay->holds_pause() && !GameState->bPauseByFrameAdvantage;
@@ -480,6 +662,9 @@ void hook_UpdateBattleSub(AREDGameState_Battle *GameState, float DeltaTime, bool
   // sample after every battle sub-update; the history only records when GameFrame advanced,
   // so engine pauses and skipped updates need no special handling here
   if (game_state.roundActive) the_bar.addFrame();
+  framedump::afterUpdate(GameState);
+  if (getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle) actionset::afterFrame();
+  if ((getGameMode() == GAME_MODE_TRAINING || getGameMode() == GAME_MODE_REPLAY) && !GameState->bNetworkBattle) situation::afterFrame(GameState);
 
   // a reset queued by this frame happens on the next one, so this frame still belongs to the old round
   checkRoundEvents(GameState);
@@ -501,6 +686,8 @@ void hook_UpdateReplay(replay_manager *Manager) {
 }
 void hook_UpdateBattleInput(asw_inputs *Analyzer, uint16_t RecFlag) {
   if (takeover::owns(Analyzer)) RecFlag = takeover::liveRecFlag();
+  else if (actionset::playing()) RecFlag = actionset::onInput(Analyzer, RecFlag);
+  else RecFlag = dummyscript::onInput(Analyzer, RecFlag);
   orig_UpdateBattleInput(Analyzer, RecFlag);
 }
 
@@ -565,6 +752,7 @@ public:
     MatchStart_Detour->hook();
 
     ASWInitFunctions();
+    actionset::init();
     //    bbscript::BBSInitializeFunctions();
 
     // Replay takeover (WistfulHopes). Only hooked if every signature it needs is found on this game version.

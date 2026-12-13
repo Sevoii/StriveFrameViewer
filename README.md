@@ -4,6 +4,15 @@ This is a fork of Procdox's Framebar viewer mod that allows you to see a SF6 sty
 
 ![image info](./docs/readme_banner.png)
 
+## Situation Library (this fork)
+
+This fork adds a situation library for training mode: tag a moment in a replay, then drill it in training with the
+opponent playing an editable [Eddienput](https://github.com/nirgoren/Eddienput) script, random mixups included. A local
+companion web app browses and edits the library. Replay takeover (F6-F9) is built in, so don't install WistfulHopes'
+build alongside it.
+
+**Setup, keys and usage: [docs/SETUP.md](docs/SETUP.md).**
+
 ## Manual Installation
 Download the `Standalone.zip` file from releases, and extract the contents into the win64 directory of GGST. If you are upgrading, delete the existing "cache" folder as it can cause issues if it is out of date.
 

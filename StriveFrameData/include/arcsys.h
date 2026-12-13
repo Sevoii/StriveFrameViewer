@@ -178,6 +178,8 @@ class player_block {
 
 public:
   FIELD(0x8, class asw_player*, entity);
+  // Tension, 0..10000 (100%). Found with the F10 recorder (12 Dec 2026): +8/frame walking forward, -5000 per RC.
+  FIELD(0x60, int, tension);
 };
 
 static_assert(sizeof(player_block) == 0x198);
@@ -274,6 +276,9 @@ public:
   ARRAY_FIELD(0xC80, class asw_entity* [107], entities);
   ARRAY_FIELD(0x3868, asw_inputs[6], inputs);
   FIELD(0x3E84, int, GameFrame);
+  // Burst gauge per side, 0..15000, and its maximum. P1 confirmed (15000 -> 0 on burst); P2 is the next int.
+  ARRAY_FIELD(0x14C8, int[2], burst);
+  ARRAY_FIELD(0x1510, int[2], burst_max);
 };
 
 class asw_scene {
@@ -285,12 +290,35 @@ public:
   // position/angle can be null
   void camera_transform(SimpleFVector *delta, SimpleFVector *position, SimpleFVector *angle) const;
   void camera_transform(SimpleFVector *position, SimpleFVector *angle) const;
+
+  // Battle camera, in 1/1000 of character position units. Found with the F10 recorder (12 Dec 2026): the centre is
+  // always (left + right) / 2, the screen is 1280 wide outside zooms, and the centre stops at +-960 at the walls.
+  // Characters outside [left, right] are pushed back in on the next frame.
+  FIELD(0xA0, int, camera_left);
+  FIELD(0xA4, int, camera_right);
+  FIELD(0xA8, int, camera_center);
+  FIELD(0xB4, int, camera_target); // where the camera is heading (the characters' midpoint, unclamped)
+  // copies the camera update fills from the fields above about a frame later
+  FIELD(0xE0, int, camera_center_prev);
+  FIELD(0xEC, int, camera_left_prev);
+  FIELD(0x120, int, camera_left_prev2);
+  FIELD(0x124, int, camera_right_prev2);
+  FIELD(0x12C, int, camera_center_prev2);
+  // Stage bounds in camera units. Every stage seen is 3200 wide, but they sit at different world offsets
+  // (-1600..1600, 1600..4800, 6400..9600 seen 12 Dec 2026), so positions only make sense relative to the stage centre.
+  // Walls are at centre +-1515000 in position units.
+  FIELD(0x134, int, stage_left);
+  FIELD(0x138, int, stage_right);
+  // These are read-only for the mod: move the camera with the game's reset routine (action_set.cpp), not by writing
+  // them, or the on-screen camera stops following.
 };
 
 class asw_state {
 public:
   static asw_state *get();
 
+  // Round timer in frames remaining (5940 = 99 s); counts down 1 per frame. Found with the F10 recorder.
+  FIELD(0xC, int, TimerFrames);
   FIELD(0x118, int, RoundCount);
 };
 
@@ -433,6 +461,9 @@ public:
   FIELD(0x18, bool, active);
   FIELD(0x20, bool, is_player);
   FIELD(0x4C, unsigned char, player_index);
+  // Character ID in roster order (Sol 0, Ky 1, Potemkin 5, Johnny 24, Ragna 34). Found with the F10 recorder:
+  // constant per character, matched Potemkin/Johnny in a replay. The byte at 0x4F holds the same value.
+  FIELD(0x4E, unsigned char, chara_id);
   FIELD(0x78, hitbox*, hitboxes);
   ARRAY_FIELD(0x114, int[19], box_counts);
   FIELD(0x114, int, hurtbox_count);
@@ -466,6 +497,9 @@ public:
   FIELD(0x3D4, int, scale_z);
   FIELD(0x4D0, int, vel_x);
   FIELD(0x4D4, int, vel_y);
+  // Hit/block pushback. Found with the F10 recorder (12 Dec 2026): while in block/hitstun with vel_x 0 the character
+  // still slides about 15x this value per frame, and it decays (-750, -645, -554, ...). Correlation 0.999.
+  FIELD(0x4F4, int, pushback);
   FIELD(0x4D8, int, gravity);
   FIELD(0x510, int, pushbox_front_offset);
   FIELD(0x768, atk_param, atk_param_hit);
@@ -736,10 +770,15 @@ enum PLATTACK_FLAG {
 class asw_player : public asw_entity {
 
 public:
+  // Health, 0..420. Found with the F10 recorder (12 Dec 2026): drops on every hit, chip on block.
+  FIELD(0x12A4, int, hp);
+  // RISC gauge, max 12800. Found with the F10 recorder (12 Dec 2026): +400..1400 per blocked hit, decays ~960/s,
+  // -2500 when hit; seen negative after hits in matches.
+  FIELD(0xCAF4, int, risc);
   FIELD(0x6370, int, enable_flag);
   FIELD(0x636C, int, attack_flag);
   FIELD(0x6390, int, blockstun);
-  FIELD(0x9B58, int, hitstun);
+  FIELD(0x9B58, int, hitstun); // not pure hitstun: holds ~8000-10000 while idle/blocking; prefer is_in_hitstun()
 
   FIELD(0x9C28, int, pushboxYUpperAir);
   FIELD(0x9C2C, int, pushboxYLowerAir);
