@@ -318,10 +318,11 @@ bool parse(const std::string &text, Script &out, std::string &error) {
   return true;
 }
 
-std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<int> &chosen) {
+std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<int> &chosen, std::vector<int> *starts) {
   std::vector<uint16_t> out;
   State state;
   chosen.clear();
+  if (starts) starts->clear();
   for (const auto &part : script.parts) {
     int pick = 0;
     if (part.size() > 1) {
@@ -329,6 +330,7 @@ std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<
       for (const auto &o : part) total += o.weight;
       if (total == 0) { // all weights 0: Eddienput skips the mixup
         chosen.push_back(-1);
+        if (starts) starts->push_back(-1);
         continue;
       }
       int r = std::uniform_int_distribution<int>(0, total - 1)(rng);
@@ -338,6 +340,7 @@ std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<
       }
     }
     chosen.push_back(pick);
+    if (starts) starts->push_back(static_cast<int>(out.size()));
     for (const auto &frame : part[pick].frames) out.push_back(state.step(frame));
   }
   return out;

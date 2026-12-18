@@ -241,4 +241,41 @@ inline std::string quote(const std::string &in) {
   return out + "\"";
 }
 
+// write a value back as compact JSON (object keys come out sorted: Value keeps them in a map)
+inline std::string dump(const Value &v) {
+  switch (v.type) {
+  case Value::Type::Null: return "null";
+  case Value::Type::Bool: return v.b ? "true" : "false";
+  case Value::Type::Number: {
+    if (static_cast<double>(v.integer) == v.num) return std::to_string(v.integer);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+    return buf;
+  }
+  case Value::Type::String: return quote(v.str);
+  case Value::Type::Array: {
+    std::string out = "[";
+    for (size_t i = 0; i < v.arr.size(); ++i) out += (i ? ", " : "") + dump(v.arr[i]);
+    return out + "]";
+  }
+  case Value::Type::Object: {
+    std::string out = "{";
+    bool first = true;
+    for (const auto &[k, x] : v.obj) {
+      out += (first ? "" : ", ") + quote(k) + ": " + dump(x);
+      first = false;
+    }
+    return out + "}";
+  }
+  }
+  return "null";
+}
+
+inline Value string(const std::string &s) {
+  Value v;
+  v.type = Value::Type::String;
+  v.str = s;
+  return v;
+}
+
 } // namespace jsonlite

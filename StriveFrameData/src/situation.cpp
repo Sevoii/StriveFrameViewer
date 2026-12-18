@@ -1,9 +1,12 @@
 #include "situation.h"
 
 #include "action_set.h"
+#include "event_log.h"
 #include "arcsys.h"
 #include "json_lite.h"
 #include "eddie.h"
+#include "grading.h"
+#include "version.h"
 
 #include <DynamicOutput/Output.hpp>
 #include <UE4SSProgram.hpp>
@@ -33,8 +36,12 @@ using actionset::SideState;
 
 namespace {
 
-constexpr int SCHEMA = 3; // 3 (13 Dec 2026): scripts are Eddienput files. 2: direction labels fixed, round-start lock.
-constexpr int OLDEST_SCHEMA = 2; // schema 2 (inputs inline in the JSON) still loads
+// 4 (17 Dec 2026): neutral situations. Characters are stored as P1 / P2 as recorded, one Eddienput script per character,
+//   and either character can be practised; settings for a character as the CPU ("then", mixup names) live with its
+//   script, grading conditions with the character you practise as. 3: scripts were opponent / your lead-in / your
+//   reference, from one point of view. 2: inputs inline in the JSON. 2 and 3 are converted to 4 when the library opens.
+constexpr int SCHEMA = 4;
+constexpr int OLDEST_MIGRATABLE = 2;
 constexpr const char *GAME_BUILD = "ragna-83527752"; // Steam, Dec 2026 patch (exe size); checked on load, warns only
 constexpr int MAX_TAG_FRAMES = 6 * 60;               // a situation runs at most 6 s past the tagged frame
 constexpr int CONTEXT_BEFORE = 60;                   // context.csv starts up to 1 s before the start frame
@@ -329,6 +336,7 @@ struct Frame {
 
 std::deque<Frame> buffer;
 int you_side = 0;
+bool you_side_chosen = false; // Y pressed in this battle: don't move you to the remembered character's side
 
 struct Tag {
   bool active = false;
@@ -368,9 +376,13 @@ std::wstring finishTag();
 
 // ---- training session ----
 
+// A situation loaded from one side: "you" is the character you practise as (slot you_slot in the recording), the other
+// is the CPU. Everything below is already turned to that point of view.
 struct Loaded {
   fs::path folder;
   std::string id, name, created, option_name = "As played";
+  int you_slot = 0;                    // 0 = you were P1 in the recording, 1 = P2
+  std::array<std::string, 2> files;    // the two scripts, by recorded slot
   int you_chara = -1, opp_chara = -1;
   int lead_in = 0;    // frames played from the start frame to the tagged frame
   int length = 0;     // frames after the tagged frame
@@ -394,10 +406,14 @@ struct Loaded {
   uint16_t then_input = 0;
   bool then_dummy = false;
   std::vector<uint16_t> rec_you, rec_opp; // as recorded (for finding where edits start)
+  // drill grading (grading.h): the "success" conditions for practising as you, and names for the CPU script's mixup options
+  std::vector<grading::Condition> success;
+  std::vector<std::vector<std::string>> mixup_names;
 };
 
-// context.csv rows with offset >= 0, indexed by offset ("" when the file is missing: no drift check)
-void loadContext(const fs::path &path, std::vector<std::array<Loaded::Pose, 2>> &out) {
+// context.csv rows with offset >= 0, indexed by offset ("" when the file is missing: no drift check). Columns are p1_ /
+// p2_; row[0] is you (slot you_slot), row[1] the CPU.
+void loadContext(const fs::path &path, std::vector<std::array<Loaded::Pose, 2>> &out, int you_slot) {
   out.clear();
   std::ifstream f(path);
   std::string line;
@@ -422,8 +438,9 @@ void loadContext(const fs::path &path, std::vector<std::array<Loaded::Pose, 2>> 
     return -1;
   };
   const int c_off = col("offset");
-  const int c[2][4] = {{col("you_state"), col("you_action_time"), col("you_pos_x"), col("you_pos_y")},
-                       {col("opp_state"), col("opp_action_time"), col("opp_pos_x"), col("opp_pos_y")}};
+  const std::string y = you_slot ? "p2_" : "p1_", o = you_slot ? "p1_" : "p2_";
+  const int c[2][4] = {{col((y + "state").c_str()), col((y + "action_time").c_str()), col((y + "pos_x").c_str()), col((y + "pos_y").c_str())},
+                       {col((o + "state").c_str()), col((o + "action_time").c_str()), col((o + "pos_x").c_str()), col((o + "pos_y").c_str())}};
   if (c_off < 0) return;
   for (const auto &cc : c) {
     for (int x : cc) {
@@ -460,7 +477,10 @@ struct Session {
   // drift check for the current rep
   bool checking = false;  // still comparing with context.csv
   int edit_from = INT_MAX; // first input frame that differs from the recording this rep
-  std::vector<int> chosen; // mixup options picked this rep (opponent.txt)
+  std::vector<int> chosen; // mixup options picked this rep (the CPU's script)
+  std::vector<int> part_starts; // input frame each part of the CPU's script started on this rep (-1 skipped)
+  int horizon = -1;        // last rep frame a grading window can close on (-1 none)
+  std::wstring last_grade; // the previous rep's grade, for the notice
   int drift_frame = -1;   // first frame that didn't match while it should have
   std::wstring drift_text;
 } session;
@@ -545,35 +565,132 @@ std::wstring revealText() {
   }
   return out.empty() ? L"" : L"Last rep " + out;
 }
+// the notice after a rep: its grade, then the reveal (V)
+std::wstring repSummary() {
+  std::wstring out = session.last_grade;
+  if (reveal) {
+    const std::wstring r = revealText();
+    if (!r.empty()) out += (out.empty() ? L"" : L"   ") + r;
+  }
+  return out;
+}
 constexpr int LIBRARY_ROWS = 10;
 bool reset_due = false; // auto-reset: set after a frame, done at the start of the next tick (where K rebuilds too)
 
 std::wstring folderLabel(int you, int opp) { return widen(charaFolder(you) + " vs " + charaFolder(opp)); }
 
-bool loadFile(const fs::path &folder, Loaded &out, std::string &error) {
-  std::ifstream f(folder / "situation.json", std::ios::binary);
-  if (!f) {
+const char *const SITUATION_KEY_ORDER[] = {"schema", "id", "name", "notes", "tags", "created", "game_build", "mod_version",
+                                           "characters", "length_frames", "start", "source", "reset", "scripts", "practise",
+                                           "as_recorded_note", "as_recorded"};
+
+// situation.json with its usual key order, one top-level key per line (anything unknown after, sorted)
+std::string writeSituationJson(const jsonlite::Value &root) {
+  std::string out = "{\n";
+  std::vector<std::string> keys;
+  for (const char *k : SITUATION_KEY_ORDER) {
+    if (root.obj.count(k)) keys.push_back(k);
+  }
+  for (const auto &[k, v] : root.obj) {
+    if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    out += "  " + jsonlite::quote(keys[i]) + ": " + jsonlite::dump(root[keys[i]]) + (i + 1 < keys.size() ? ",\n" : "\n");
+  }
+  return out + "}\n";
+}
+
+bool writeText(const fs::path &path, const std::string &text) {
+  const fs::path tmp = path.string() + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!f) return false;
+    f << text;
+    if (!f) return false;
+  }
+  std::error_code ec;
+  fs::rename(tmp, path, ec);
+  return !ec;
+}
+
+std::string readText(const fs::path &path) {
+  std::ifstream f(path, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+const char *slotKey(int slot) { return slot ? "p2" : "p1"; }
+
+// a character's script file: p1_Elphelt.txt (the slot keeps mirror matches apart)
+std::string scriptFile(int slot, int chara) { return std::format("p{}_{}.txt", slot + 1, charaFolder(chara)); }
+
+// "Elphelt vs Johnny - round 2, 0:43" (replays: round and clock time at the takeover) or "- training 23:41"
+std::string neutralName(int p1, int p2, bool replay, int round, int timer, const std::string &clock) {
+  if (replay) {
+    const int elapsed = std::max(0, ROUND_TIMER_FULL - timer) / 60;
+    return std::format("{} vs {} - round {}, {}:{:02}", charaFolder(p1), charaFolder(p2), round, elapsed / 60, elapsed % 60);
+  }
+  return std::format("{} vs {} - training {}", charaFolder(p1), charaFolder(p2), clock);
+}
+
+// the comments at the top of a character's script
+std::vector<std::string> scriptComments(int slot, int chara, int p1, int p2, int round, int lead_in, size_t frames) {
+  const std::string who = charaFolder(chara);
+  return {std::format("{} (P{}), {} vs {}, round {}: from the situation's start frame, {} frames.", who, slot + 1, charaFolder(p1),
+                      charaFolder(p2), round, frames),
+          std::format("Practising as {}: the first {} frames are played for you, then you take over (the rest is what was", who, lead_in),
+          "done in the original, kept for comparison).",
+          std::format("{} as the CPU: all of it plays, then \"then\" (situation.json, scripts) decides what follows:", who),
+          "idle, block, crouch_block or dummy. Edit freely: startmix / option <weight> / endmix picks a random option per rep.",
+          "Directions are relative to this character's facing (6 = forward), like Eddienput's P1 side."};
+}
+
+struct Header {
+  int schema = -1;
+  std::array<int, 2> chara = {-1, -1}; // P1, P2 (schema 4)
+};
+
+bool readHeader(const fs::path &folder, Header &h, std::string &error) {
+  jsonlite::Value root;
+  if (!jsonlite::Parser(readText(folder / "situation.json")).parse(root, error)) return false;
+  h.schema = static_cast<int>(root["schema"].asInt(-1));
+  h.chara = {static_cast<int>(root["characters"]["p1"].asInt(-1)), static_cast<int>(root["characters"]["p2"].asInt(-1))};
+  return true;
+}
+
+// which recorded slot you play when your character is `you` and the CPU's `opp`; in a mirror match, the side you're on
+int slotFor(const std::array<int, 2> &chara, int you, int opp, int side) {
+  if (chara[0] == chara[1]) return (you == chara[0] && opp == chara[0]) ? side : -1;
+  if (chara[0] == you && chara[1] == opp) return 0;
+  if (chara[1] == you && chara[0] == opp) return 1;
+  return -1;
+}
+
+bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_slot) {
+  jsonlite::Value root;
+  const std::string text = readText(folder / "situation.json");
+  if (text.empty()) {
     error = "situation.json missing";
     return false;
   }
-  std::stringstream ss;
-  ss << f.rdbuf();
-  const std::string text = ss.str();
-  jsonlite::Value root;
   if (!jsonlite::Parser(text).parse(root, error)) return false;
   const int schema = static_cast<int>(root["schema"].asInt(-1));
-  if (schema < OLDEST_SCHEMA || schema > SCHEMA) {
-    error = "schema " + std::to_string(schema) + " not supported (this build reads " + std::to_string(OLDEST_SCHEMA) + " to " +
-            std::to_string(SCHEMA) + ")";
+  if (schema != SCHEMA) {
+    error = schema >= OLDEST_MIGRATABLE && schema < SCHEMA ? "old format (opening the library converts it)"
+                                                           : "schema " + std::to_string(schema) + " not supported (this build reads " +
+                                                                 std::to_string(SCHEMA) + ")";
     return false;
   }
+  const int you = you_slot, opp = 1 - you_slot;
+  const char *yk = slotKey(you), *ok = slotKey(opp);
   out = Loaded{};
   out.folder = folder;
+  out.you_slot = you;
   out.id = root["id"].asString();
   out.name = root["name"].asString(folder.filename().string());
   out.created = root["created"].asString();
-  out.you_chara = static_cast<int>(root["characters"]["you"].asInt(-1));
-  out.opp_chara = static_cast<int>(root["characters"]["opponent"].asInt(-1));
+  out.you_chara = static_cast<int>(root["characters"][yk].asInt(-1));
+  out.opp_chara = static_cast<int>(root["characters"][ok].asInt(-1));
   out.build_mismatch = root["game_build"].asString() != GAME_BUILD;
   const auto &start = root["start"];
   out.lead_in = static_cast<int>(start["frames_before_tag"].asInt(-1));
@@ -585,8 +702,8 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error) {
   }
 
   auto &spec = out.spec;
-  if (!parseSide(start["you"], out.you_chara, spec.side[0], error)) return false;
-  if (!parseSide(start["opponent"], out.opp_chara, spec.side[1], error)) return false;
+  if (!parseSide(start[yk], out.you_chara, spec.side[0], error)) return false;
+  if (!parseSide(start[ok], out.opp_chara, spec.side[1], error)) return false;
   // stored relative to the stage middle: the rebuild shifts from stage middle 0 onto the current stage
   const auto &cam = start["camera"];
   spec.camera.stage_recorded = true;
@@ -595,91 +712,366 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error) {
   spec.camera.center = static_cast<int>(cam["center"].asInt());
   spec.camera.left = static_cast<int>(cam["left"].asInt());
   spec.camera.right = static_cast<int>(cam["right"].asInt());
-  spec.has_history = parseHistory(start["input_history"]["you"].asString(), spec.history[0]) &&
-                     parseHistory(start["input_history"]["opponent"].asString(), spec.history[1]);
+  spec.has_history = parseHistory(start["input_history"][yk].asString(), spec.history[0]) &&
+                     parseHistory(start["input_history"][ok].asString(), spec.history[1]);
 
-  // what the opponent does once their inputs run out: idle (no input), block / crouch_block (hold back / down-back,
-  // facing-relative), or dummy (the training dummy's own behaviour from the training menu)
-  const auto &opp_json = root["opponent"];
-  const jsonlite::Value &then_holder = schema >= 3 ? opp_json : opp_json["options"].at(0);
-  const std::string then = then_holder["then"].asString("idle");
+  // the CPU's settings live with its script: what it does once the script runs out (idle, block / crouch_block = hold
+  // back / down-back facing-relative, dummy = the training dummy's own behaviour), and names for its mixup options
+  const auto &cpu = root["scripts"][ok];
+  const std::string then = cpu["then"].asString("idle");
   if (then == "idle") out.then_input = 0;
   else if (then == "block") out.then_input = BACK;
   else if (then == "crouch_block") out.then_input = DOWN | BACK;
   else if (then == "dummy") out.then_dummy = true;
   else {
-    error = "opponent \"then\" must be idle, block, crouch_block or dummy (is \"" + then + "\")";
+    error = "\"then\" must be idle, block, crouch_block or dummy (is \"" + then + "\")";
     return false;
+  }
+  for (const auto &m : cpu["mixup_names"].arr) {
+    std::vector<std::string> names;
+    for (const auto &n : m.arr) names.push_back(n.asString());
+    out.mixup_names.push_back(std::move(names));
   }
 
   std::error_code ec;
   out.mtime = fs::last_write_time(folder / "situation.json", ec);
-  if (schema >= 3) {
-    // Eddienput files next to situation.json
-    auto readScript = [&](const std::string &file, eddie::Script &script) {
-      const fs::path path = folder / file;
-      std::ifstream f(path, std::ios::binary);
-      if (file.empty() || !f) {
-        error = "missing " + (file.empty() ? std::string("script file name") : file);
-        return false;
-      }
-      std::stringstream ss;
-      ss << f.rdbuf();
-      std::string e;
-      if (!eddie::parse(ss.str(), script, e)) {
-        error = file + ": " + e;
-        return false;
-      }
-      std::error_code ec2;
-      out.mtime = std::max(out.mtime, fs::last_write_time(path, ec2));
-      return true;
-    };
-    eddie::Script lead_script, reference_script;
-    if (!readScript(opp_json["script"].asString(), out.opp_script)) return false;
-    if (!readScript(root["you"]["lead_in"].asString(), lead_script)) return false;
-    if (!readScript(root["you"]["reference"].asString(), reference_script)) return false;
-    out.opp_scripted = true;
-    out.option_name = opp_json["script"].asString();
-    // an Eddienput part ends with one extra release frame: your lead-in is exactly frames_before_tag long
-    out.lead = eddie::playFirst(lead_script);
-    out.lead.resize(static_cast<size_t>(out.lead_in), 0);
-    out.reference = eddie::playFirst(reference_script);
-  } else {
-    // schema 2: run-length lists inline in the JSON
-    const auto &option = opp_json["options"].at(0);
-    out.option_name = option["name"].asString("As played");
-    if (!parseRle(option["inputs"], out.opp_fixed, error)) {
-      error = "opponent option \"" + out.option_name + "\": " + error;
+  std::array<eddie::Script, 2> scripts;
+  for (int k = 0; k < 2; ++k) {
+    const std::string file = root["scripts"][slotKey(k)]["file"].asString();
+    out.files[k] = file;
+    std::ifstream f(folder / file, std::ios::binary);
+    if (file.empty() || !f) {
+      error = "missing " + (file.empty() ? std::string("script file name") : file);
       return false;
     }
-    if (!parseRle(root["you"]["lead_in"], out.lead, error)) return false;
-    if (!parseRle(root["you"]["reference"], out.reference, error)) return false;
-    if (static_cast<int>(out.lead.size()) != out.lead_in) {
-      error = "you.lead_in has " + std::to_string(out.lead.size()) + " frames, expected " + std::to_string(out.lead_in);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string e;
+    if (!eddie::parse(ss.str(), scripts[k], e)) {
+      error = file + ": " + e;
       return false;
     }
+    std::error_code ec2;
+    out.mtime = std::max(out.mtime, fs::last_write_time(folder / file, ec2));
   }
+  out.opp_script = std::move(scripts[opp]);
+  out.opp_scripted = true;
+  out.option_name = out.files[opp];
+  // your own script: its first frames_before_tag frames are your lead-in, the rest the reference (an Eddienput part ends
+  // with one extra release frame, so the lead-in is cut to length)
+  const std::vector<uint16_t> yours = eddie::playFirst(scripts[you]);
+  out.lead.assign(yours.begin(), yours.begin() + std::min(yours.size(), static_cast<size_t>(out.lead_in)));
+  out.lead.resize(static_cast<size_t>(out.lead_in), 0);
+  if (yours.size() > static_cast<size_t>(out.lead_in)) out.reference.assign(yours.begin() + out.lead_in, yours.end());
+
   // the original inputs, for finding where an edit starts (files without them count as unedited)
   const auto &recorded = root["as_recorded"];
   if (recorded.isObject()) {
-    if (!parseRle(recorded["you"], out.rec_you, error) || !parseRle(recorded["opponent"], out.rec_opp, error)) {
+    if (!parseRle(recorded[yk], out.rec_you, error) || !parseRle(recorded[ok], out.rec_opp, error)) {
       out.rec_you.clear();
       out.rec_opp.clear();
     }
     error.clear();
   }
-  loadContext(folder / "context.csv", out.context);
+  // drill grading: the conditions for practising as this character
+  if (!grading::parse(root["practise"][yk]["success"], out.mixup_names, out.success, error)) return false;
+
+  loadContext(folder / "context.csv", out.context, you);
   spec.inputs_relative = true;
   spec.label = widen(out.name);
   return true;
 }
 
+// ---- converting schema 2 and 3 situations ------------------------------------------------------------------------
+//
+// Up to 17 Dec 2026 a situation was saved from one character's point of view: opponent.txt, you_lead_in.txt,
+// you_reference.txt and situations/<you>/<opponent>/. Converting keeps everything: the opponent's script as it is (edits
+// included) becomes that character's script with its "then" and mixup names, your lead-in and reference join into your
+// character's script, the grading conditions become the ones for practising as your character, context.csv's columns
+// are renamed p1_ / p2_, and the folder moves to situations/<P1>/<P2>/ (decks and reps.jsonl follow). An automatic name
+// becomes a neutral one.
+
+// point every mention of a moved situation at its new path; old reps also learn which side was played
+void followMove(const std::string &old_rel, const std::string &new_rel, int you_slot) {
+  std::error_code ec;
+  if (old_rel != new_rel) {
+    for (const auto &entry : fs::directory_iterator(libraryDir() / "decks", ec)) {
+      if (entry.path().extension() != ".json") continue;
+      jsonlite::Value deck;
+      std::string e;
+      if (!jsonlite::Parser(readText(entry.path())).parse(deck, e) || !deck.isObject()) continue;
+      bool changed = false;
+      for (auto &item : deck.obj["situations"].arr) {
+        if (item.asString() == old_rel) {
+          item = jsonlite::string(new_rel);
+          changed = true;
+        }
+      }
+      if (changed) writeText(entry.path(), jsonlite::dump(deck) + "\n");
+    }
+  }
+  const fs::path reps = libraryDir() / "reps.jsonl";
+  const std::string text = readText(reps);
+  if (text.empty()) return;
+  const std::string from = "\"path\": " + jsonlite::quote(old_rel);
+  const std::string to = "\"path\": " + jsonlite::quote(new_rel) + ", \"as\": \"" + slotKey(you_slot) + "\"";
+  std::string out;
+  bool changed = false;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    const size_t at = line.find(from);
+    if (at != std::string::npos && line.find("\"as\": ") == std::string::npos) {
+      line.replace(at, from.size(), to);
+      changed = true;
+    }
+    out += line + "\n";
+  }
+  if (changed) writeText(reps, out);
+}
+
+bool migrateFolder(const fs::path &folder, fs::path &now, std::string &error) {
+  now = folder;
+  jsonlite::Value root;
+  if (!jsonlite::Parser(readText(folder / "situation.json")).parse(root, error)) return false;
+  const int schema = static_cast<int>(root["schema"].asInt(-1));
+  if (schema == SCHEMA) return true;
+  if (schema < OLDEST_MIGRATABLE || schema > SCHEMA) {
+    error = "schema " + std::to_string(schema) + " is too old to convert: tag it again";
+    return false;
+  }
+  const int you = root["captured_slot"]["you"].asString("p1") == "p2" ? 1 : 0, opp = 1 - you;
+  const char *yk = slotKey(you), *ok = slotKey(opp);
+  std::array<int, 2> chara{};
+  chara[you] = static_cast<int>(root["characters"]["you"].asInt(-1));
+  chara[opp] = static_cast<int>(root["characters"]["opponent"].asInt(-1));
+  const int lead_in = static_cast<int>(root["start"]["frames_before_tag"].asInt(-1));
+  const int length = static_cast<int>(root["length_frames"].asInt(-1));
+  const int round = static_cast<int>(root["source"]["round"].asInt(0));
+  if (chara[0] < 0 || chara[1] < 0 || lead_in < 0 || length < 0) {
+    error = "characters or lengths missing";
+    return false;
+  }
+
+  // the two scripts
+  std::string opp_text, then;
+  std::vector<uint16_t> lead, reference;
+  if (schema == 3) {
+    const std::string opp_file = root["opponent"]["script"].asString("opponent.txt");
+    opp_text = readText(folder / opp_file);
+    eddie::Script ls, rs, os;
+    std::string e;
+    if (opp_text.empty() || !eddie::parse(opp_text, os, e)) {
+      error = opp_file + (opp_text.empty() ? std::string(" missing") : ": " + e);
+      return false;
+    }
+    if (!eddie::parse(readText(folder / root["you"]["lead_in"].asString("you_lead_in.txt")), ls, e) ||
+        !eddie::parse(readText(folder / root["you"]["reference"].asString("you_reference.txt")), rs, e)) {
+      error = "your lead-in or reference script: " + e;
+      return false;
+    }
+    lead = eddie::playFirst(ls);
+    reference = eddie::playFirst(rs);
+    then = root["opponent"]["then"].asString("idle");
+  } else {
+    const auto &option = root["opponent"]["options"].at(0);
+    std::vector<uint16_t> opp_frames;
+    if (!parseRle(option["inputs"], opp_frames, error) || !parseRle(root["you"]["lead_in"], lead, error) ||
+        !parseRle(root["you"]["reference"], reference, error))
+      return false;
+    opp_text = eddie::write(opp_frames, scriptComments(opp, chara[opp], chara[0], chara[1], round, lead_in, opp_frames.size()));
+    then = option["then"].asString("idle");
+  }
+  lead.resize(static_cast<size_t>(lead_in), 0);
+  reference.resize(static_cast<size_t>(length), 0);
+  std::vector<uint16_t> you_frames = lead;
+  you_frames.insert(you_frames.end(), reference.begin(), reference.end());
+  const std::string you_text = eddie::write(you_frames, scriptComments(you, chara[you], chara[0], chara[1], round, lead_in, you_frames.size()));
+
+  // context.csv: you_ / opp_ columns become p1_ / p2_; the clock at the takeover names the situation
+  std::string context_out;
+  int timer_at_takeover = ROUND_TIMER_FULL;
+  {
+    std::istringstream in(readText(folder / "context.csv"));
+    std::string line;
+    size_t offset_col = SIZE_MAX, timer_col = SIZE_MAX;
+    bool header = true;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty()) continue;
+      std::vector<std::string> cells;
+      std::stringstream ls(line);
+      std::string cell;
+      while (std::getline(ls, cell, ',')) cells.push_back(cell);
+      if (header) {
+        for (size_t i = 0; i < cells.size(); ++i) {
+          if (cells[i] == "offset") offset_col = i;
+          if (cells[i] == "timer") timer_col = i;
+          if (cells[i].rfind("you_", 0) == 0) cells[i] = std::string(yk) + "_" + cells[i].substr(4);
+          else if (cells[i].rfind("opp_", 0) == 0) cells[i] = std::string(ok) + "_" + cells[i].substr(4);
+        }
+        header = false;
+      } else if (offset_col < cells.size() && timer_col < cells.size() && cells[offset_col] == std::to_string(lead_in)) {
+        try {
+          timer_at_takeover = std::stoi(cells[timer_col]);
+        } catch (...) {
+        }
+      }
+      for (size_t i = 0; i < cells.size(); ++i) context_out += (i ? "," : "") + cells[i];
+      context_out += "\n";
+    }
+  }
+
+  // situation.json
+  jsonlite::Value out;
+  out.type = jsonlite::Value::Type::Object;
+  auto num = [](int64_t v) {
+    jsonlite::Value n;
+    n.type = jsonlite::Value::Type::Number;
+    n.integer = v;
+    n.num = static_cast<double>(v);
+    return n;
+  };
+  auto obj = []() {
+    jsonlite::Value o;
+    o.type = jsonlite::Value::Type::Object;
+    return o;
+  };
+  for (const char *k : {"id", "notes", "tags", "created", "game_build", "mod_version", "length_frames", "source", "reset"}) {
+    if (root[k].type != jsonlite::Value::Type::Null) out.obj[k] = root[k];
+  }
+  out.obj["schema"] = num(SCHEMA);
+  // an automatic name ("<you> vs <opponent> - <state> (round N)") becomes a neutral one; a name you gave stays
+  std::string name = root["name"].asString(folder.filename().string());
+  const std::string old_prefix = charaFolder(chara[you]) + " vs " + charaFolder(chara[opp]) + " - ";
+  if (name.rfind(old_prefix, 0) == 0 && name.size() > 2 && name.back() == ')' && name.find(" (round ") != std::string::npos) {
+    const std::string created = root["created"].asString();
+    name = neutralName(chara[0], chara[1], root["source"]["kind"].asString() == "replay", round, timer_at_takeover,
+                       created.size() >= 16 ? created.substr(11, 5) : created);
+  }
+  out.obj["name"] = jsonlite::string(name);
+  jsonlite::Value chars = obj();
+  chars.obj["p1"] = num(chara[0]);
+  chars.obj["p2"] = num(chara[1]);
+  out.obj["characters"] = chars;
+  jsonlite::Value start = root["start"];
+  for (const char *group : {"", "input_history", "pressed_again"}) {
+    if (*group && !start[group].isObject()) continue;
+    jsonlite::Value &g = *group ? start.obj[group] : start;
+    jsonlite::Value y = g["you"], o = g["opponent"];
+    g.obj.erase("you");
+    g.obj.erase("opponent");
+    g.obj[yk] = y;
+    g.obj[ok] = o;
+  }
+  out.obj["start"] = start;
+  jsonlite::Value scripts = obj(), ys = obj(), os = obj();
+  ys.obj["file"] = jsonlite::string(scriptFile(you, chara[you]));
+  ys.obj["then"] = jsonlite::string("idle");
+  os.obj["file"] = jsonlite::string(scriptFile(opp, chara[opp]));
+  os.obj["then"] = jsonlite::string(then);
+  if (root["mixup_names"].size()) os.obj["mixup_names"] = root["mixup_names"];
+  scripts.obj[yk] = ys;
+  scripts.obj[ok] = os;
+  out.obj["scripts"] = scripts;
+  if (root["success"].size()) {
+    jsonlite::Value practise = obj(), mine = obj();
+    mine.obj["success"] = root["success"];
+    practise.obj[yk] = mine;
+    out.obj["practise"] = practise;
+  }
+  if (root["as_recorded"].isObject()) {
+    jsonlite::Value rec = obj();
+    rec.obj[yk] = root["as_recorded"]["you"];
+    rec.obj[ok] = root["as_recorded"]["opponent"];
+    out.obj["as_recorded_note"] = jsonlite::string("original inputs for the drift check; edit the .txt scripts, not this");
+    out.obj["as_recorded"] = rec;
+  }
+
+  if (!writeText(folder / scriptFile(you, chara[you]), you_text) || !writeText(folder / scriptFile(opp, chara[opp]), opp_text) ||
+      !writeText(folder / "context.csv", context_out) || !writeText(folder / "situation.json", writeSituationJson(out))) {
+    error = "could not write the converted files";
+    return false;
+  }
+  std::error_code ec;
+  for (const char *old : {"opponent.txt", "you_lead_in.txt", "you_reference.txt"}) fs::remove(folder / old, ec);
+
+  // situations/<P1>/<P2>/
+  const fs::path base = libraryDir() / "situations";
+  const fs::path target = base / charaFolder(chara[0]) / charaFolder(chara[1]) / folder.filename();
+  if (target != folder) {
+    fs::create_directories(target.parent_path(), ec);
+    fs::rename(folder, target, ec);
+    if (ec) {
+      error = "converted, but could not move it to " + target.string();
+      return false;
+    }
+    now = target;
+  }
+  followMove(folder.lexically_relative(base).generic_string(), now.lexically_relative(base).generic_string(), you);
+  send<LogLevel::Verbose>(STR("[situation] converted {} from schema {}\n"), now.wstring(), schema);
+  return true;
+}
+
+// ---- which character you practise as -----------------------------------------------------------------------------
+// The characters you practised as, most recent first (library settings.json "practise_as"). The library starts on the
+// side of the most recent one that's in the battle; Y still switches.
+
+std::vector<int> practiseAs() {
+  jsonlite::Value v;
+  std::string e;
+  std::vector<int> out;
+  if (jsonlite::Parser(readText(libraryDir() / "settings.json")).parse(v, e)) {
+    for (const auto &x : v["practise_as"].arr) out.push_back(static_cast<int>(x.asInt(-1)));
+  }
+  return out;
+}
+
+void rememberPractiseAs(int chara) {
+  jsonlite::Value v;
+  std::string e;
+  if (!jsonlite::Parser(readText(libraryDir() / "settings.json")).parse(v, e) || !v.isObject()) {
+    v = jsonlite::Value{};
+    v.type = jsonlite::Value::Type::Object;
+  }
+  std::vector<int> list = {chara};
+  for (int c : practiseAs()) {
+    if (c != chara && list.size() < 8) list.push_back(c);
+  }
+  jsonlite::Value arr;
+  arr.type = jsonlite::Value::Type::Array;
+  for (int c : list) {
+    jsonlite::Value n;
+    n.type = jsonlite::Value::Type::Number;
+    n.integer = c;
+    n.num = c;
+    arr.arr.push_back(n);
+  }
+  v.obj["practise_as"] = arr;
+  std::error_code ec;
+  fs::create_directories(libraryDir(), ec);
+  writeText(libraryDir() / "settings.json", jsonlite::dump(v) + "\n");
+}
+
+// the side of the most recent character you practise as, if exactly one side has them; -1 if none applies
+int rememberedSide(int chara0, int chara1) {
+  if (chara0 == chara1) return -1;
+  for (int c : practiseAs()) {
+    if (c == chara0) return 0;
+    if (c == chara1) return 1;
+  }
+  return -1;
+}
+
 // Build this rep's inputs: your lead-in and reference, the opponent's script (a mixup option chosen per rep), then
 // its "then" behaviour. Returns the first input frame that differs from the recording (INT_MAX if none).
-int buildRepInputs(Loaded &sit, std::vector<int> &chosen) {
+int buildRepInputs(Loaded &sit, std::vector<int> &chosen, std::vector<int> &starts) {
   static std::mt19937 rng(static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count()));
-  std::vector<uint16_t> opp = sit.opp_scripted ? eddie::play(sit.opp_script, rng, chosen) : sit.opp_fixed;
-  if (!sit.opp_scripted) chosen.clear();
+  std::vector<uint16_t> opp = sit.opp_scripted ? eddie::play(sit.opp_script, rng, chosen, &starts) : sit.opp_fixed;
+  if (!sit.opp_scripted) {
+    chosen.clear();
+    starts.clear();
+  }
   const size_t opp_len = opp.size();
   const size_t total = static_cast<size_t>(sit.lead_in + sit.length);
   std::vector<uint16_t> you = sit.lead;
@@ -711,31 +1103,88 @@ int buildRepInputs(Loaded &sit, std::vector<int> &chosen) {
   return edit_from;
 }
 
-// situation folders for one matchup, newest first (folder names start with the capture time)
-std::vector<fs::path> listFolder(int you, int opp) {
-  std::vector<fs::path> out;
-  const fs::path dir = libraryDir() / "situations" / charaFolder(you) / charaFolder(opp);
-  std::error_code ec;
-  for (const auto &entry : fs::directory_iterator(dir, ec)) {
-    if (entry.is_directory(ec) && fs::exists(entry.path() / "situation.json", ec)) out.push_back(entry.path());
+// what grading needs to know about the current rep. Rep frame f plays input frame f - 1 (actionset::onInput), so an
+// input frame k is rep frame k + 1: you take over on lead_in + 1.
+grading::RepInfo repInfo() {
+  grading::RepInfo r;
+  const auto &sit = session.sit;
+  r.you_side = you_side;
+  r.takeover = sit.lead_in + 1;
+  r.frames = std::max(0, actionset::framesSinceRebuild());
+  if (sit.opp_scripted) {
+    const auto &parts = sit.opp_script.parts;
+    for (size_t i = 0; i < parts.size() && i < session.chosen.size(); ++i) {
+      if (parts[i].size() < 2) continue; // fixed lines, not a mixup
+      const int start = i < session.part_starts.size() ? session.part_starts[i] : -1;
+      r.mixup_starts.push_back(start < 0 ? -1 : start + 1);
+      r.mixup_chosen.push_back(session.chosen[i] < 0 ? -1 : session.chosen[i] + 1);
+      const size_t m = r.mixup_names.size();
+      r.mixup_names.push_back(m < sit.mixup_names.size() ? sit.mixup_names[m] : std::vector<std::string>{});
+    }
   }
-  std::sort(out.begin(), out.end(), [](const fs::path &a, const fs::path &b) { return a.filename() > b.filename(); });
+  return r;
+}
+
+std::wstring gradeText(const grading::Grade &g) {
+  if (!g.graded) return L"";
+  int pass = 0, counted = 0;
+  for (const auto &r : g.results) {
+    if (r.status == grading::Result::Skipped) continue;
+    ++counted;
+    pass += r.status == grading::Result::Pass;
+  }
+  std::wstring text;
+  if (g.pass) {
+    text = std::format(L"PASS {}/{}", pass, counted);
+  } else {
+    const auto &c = session.sit.success[g.first_fail];
+    text = std::format(L"FAIL {}/{}: {} ({})", pass, counted, widen(c.label.empty() ? grading::describe(c) : c.label),
+                       widen(g.results[g.first_fail].reason));
+  }
+  if (session.drift_frame >= 0) text += L"  [drifted: grade may be off]";
+  return text;
+}
+
+// situation folders for a matchup, either character on either side, newest first (folder names start with the capture
+// time). Schema 4 folders are situations/<P1>/<P2>/; old ones were situations/<you>/<opponent>/, so both orders cover
+// those too.
+std::vector<fs::path> listMatchup(int a, int b) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  for (const auto &[x, y] : {std::pair{a, b}, std::pair{b, a}}) {
+    if (x == y && !out.empty()) break; // a mirror match is one folder
+    const fs::path dir = libraryDir() / "situations" / charaFolder(x) / charaFolder(y);
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+      if (entry.is_directory(ec) && fs::exists(entry.path() / "situation.json", ec)) out.push_back(entry.path());
+    }
+    if (x == y) break;
+  }
+  std::sort(out.begin(), out.end(), [](const fs::path &p, const fs::path &q) { return p.filename() > q.filename(); });
   return out;
 }
 
 void logRep(const char *how) {
   const int frames = actionset::framesSinceRebuild();
-  if (!session.active || frames <= 0) return;
+  if (!session.active || frames <= 0) {
+    event_log::discardRep();
+    return;
+  }
+  // the rep's events (event_log.h), written to their own file; reps.jsonl points to it
+  std::vector<events::Event> evs;
+  const std::string events_file = event_log::endRep(&evs);
+  const grading::Grade grade = grading::evaluate(session.sit.success, evs, repInfo());
+  session.last_grade = gradeText(grade);
+  if (grade.graded) send<LogLevel::Verbose>(STR("[situation] rep {}: {}\n"), session.reps, session.last_grade);
   std::error_code ec;
   fs::create_directories(libraryDir(), ec);
   std::ofstream f(libraryDir() / "reps.jsonl", std::ios::app);
   if (!f) return;
   const fs::path rel = session.sit.folder.lexically_relative(libraryDir() / "situations");
   f << "{\"time\": " << jsonlite::quote(localTime("%Y-%m-%dT%H:%M:%S")) << ", \"situation\": " << jsonlite::quote(session.sit.id)
-    << ", \"path\": " << jsonlite::quote(rel.generic_string()) << ", \"option\": " << jsonlite::quote(session.sit.option_name) << ", \"frames\": " << frames
+    << ", \"path\": " << jsonlite::quote(rel.generic_string()) << ", \"as\": \"" << slotKey(session.sit.you_slot) << "\", \"option\": " << jsonlite::quote(session.sit.option_name) << ", \"frames\": " << frames
     << ", \"live_frames\": " << std::max(0, frames - session.sit.lead_in) << ", \"end\": \"" << how << "\""
     << ", \"drift_frame\": " << (session.drift_frame >= 0 ? std::to_string(session.drift_frame) : std::string("null"));
-  // which option each mixup in opponent.txt picked (1-based, -1 = skipped), for ratio stats later
+  // which option each mixup in the CPU's script picked (1-based, -1 = skipped), for ratio stats later
   bool any_mix = false;
   for (int c : session.chosen) any_mix |= c != 0;
   if (session.chosen.size() > 1 || any_mix) {
@@ -743,6 +1192,8 @@ void logRep(const char *how) {
     for (size_t i = 0; i < session.chosen.size(); ++i) f << (i ? ", " : "") << (session.chosen[i] < 0 ? -1 : session.chosen[i] + 1);
     f << "]";
   }
+  if (!events_file.empty()) f << ", \"events\": " << jsonlite::quote(events_file);
+  if (grade.graded) f << ", " << grading::toJson(grade, session.sit.success);
   f << "}\n";
 }
 
@@ -758,12 +1209,14 @@ std::wstring startRep() {
            std::format(L" with you on P{} (Y switches)", you_side + 1);
   }
   sit.spec.map0 = you_side;
-  session.edit_from = buildRepInputs(sit, session.chosen);
+  session.edit_from = buildRepInputs(sit, session.chosen, session.part_starts);
   const std::wstring error = actionset::rebuild(sit.spec);
   if (!error.empty()) {
     session.active = false;
     return error;
   }
+  event_log::beginRep(you_side, sit.id);
+  session.horizon = grading::horizon(sit.success, repInfo());
   session.checking = !sit.context.empty();
   session.drift_frame = -1;
   session.drift_text.clear();
@@ -829,7 +1282,8 @@ void situation::afterFrame(AREDGameState_Battle *) {
     const int frames = actionset::framesSinceRebuild();
     if (frames < 0) {
       session.active = false; // something else rebuilt or the battle restarted
-    } else if (frames >= session.sit.lead_in + session.sit.length + RESET_GRACE) {
+    } else if (frames >= std::max(session.sit.lead_in + session.sit.length, session.horizon) + RESET_GRACE) {
+      // a grading window that runs past the situation's length keeps the rep going until it closes
       reset_due = true;
     }
   }
@@ -840,7 +1294,7 @@ void situation::beforeTick() {
   reset_due = false;
   if (!session.active) return;
   logRep("auto");
-  const std::wstring last = reveal ? revealText() : L"";
+  const std::wstring last = repSummary();
   const std::wstring error = startRep();
   if (!error.empty()) notice(error);
   else if (!last.empty()) notice(last);
@@ -859,8 +1313,7 @@ void situation::toggleTag() {
   tag.frame = buffer.back().frame;
   tag.takeover = -1;
   tag.replay = getGameMode() == GAME_MODE_REPLAY;
-  const int you = buffer.back().side[you_side].chara;
-  notice(std::format(L"Tag start at frame {}, practising as {} (P{}): T ends", tag.frame, widen(charaFolder(you)), you_side + 1));
+  notice(std::format(L"Tag start at frame {}: I marks where the player takes over, T ends", tag.frame));
 }
 
 void situation::markTakeover() {
@@ -873,10 +1326,19 @@ void situation::markTakeover() {
 }
 
 void situation::toggleYouSide() {
+  if (getGameMode() != GAME_MODE_TRAINING) {
+    notice(L"Y picks the character you practise as, in training. Tags save both characters.");
+    return;
+  }
   you_side = 1 - you_side;
+  you_side_chosen = true;
   std::wstring who;
   if (!buffer.empty()) who = L" (" + widen(charaFolder(buffer.back().side[you_side].chara)) + L")";
   notice(std::format(L"You are P{}{}", you_side + 1, who));
+  if (library.open) { // list the situations from the new side
+    library.open = false;
+    toggleLibrary();
+  }
 }
 
 int situation::youSide() { return you_side; }
@@ -968,7 +1430,6 @@ std::wstring finishTag() {
   }
 
   const Frame &s0 = buffer[start];
-  const int you = you_side, opp = 1 - you_side;
 
   // A press held through the lock: make it a fresh press on the frame after the start. The history must show the button
   // up at the start (current and previous RECFLG, and the newest history entry), or the game sees it as still held.
@@ -996,27 +1457,26 @@ std::wstring finishTag() {
   const int length = static_cast<int>(end - handover);
   const int stage_mid = s0.camera.stage_recorded ? s0.camera.stage_mid : 0;
 
-  // facing-relative inputs: the input fed on frame j is read with the facing the character had after frame j - 1
-  std::vector<uint16_t> you_inputs, opp_inputs;
+  // facing-relative inputs per character: the input fed on frame j is read with the facing it had after frame j - 1
+  std::array<std::vector<uint16_t>, 2> inputs;
   for (size_t j = start + 1; j <= end; ++j) {
     const Frame &prev = buffer[j - 1];
     const Frame &cur = buffer[j];
-    for (int s : {you, opp}) {
+    for (int s = 0; s < 2; ++s) {
       uint16_t flags = static_cast<uint16_t>(cur.side[s].input);
       if (j == start + 1) flags |= repress[s];
       if (prev.side[s].facing) flags = mirror(flags);
-      (s == you ? you_inputs : opp_inputs).push_back(flags);
+      inputs[s].push_back(flags);
     }
   }
-  const std::vector<uint16_t> lead(you_inputs.begin(), you_inputs.begin() + lead_in);
-  const std::vector<uint16_t> reference(you_inputs.begin() + lead_in, you_inputs.end());
 
-  const int you_chara = s0.side[you].chara, opp_chara = s0.side[opp].chara;
+  // neutral: P1 and P2 as recorded; either can be practised later
+  const std::array<int, 2> chara = {s0.side[0].chara, s0.side[1].chara};
+  const int round = buffer[handover].round;
   const std::string id = randomId();
   const std::string stamp = localTime("%Y%m%d_%H%M%S");
-  const std::string name = std::format("{} vs {} - {} (round {})", charaFolder(you_chara), charaFolder(opp_chara),
-                                       buffer[handover].side[opp].state, buffer[handover].round);
-  const fs::path folder = libraryDir() / "situations" / charaFolder(you_chara) / charaFolder(opp_chara) / (stamp + "_" + id);
+  const std::string name = neutralName(chara[0], chara[1], tag.replay, round, buffer[handover].timer, localTime("%H:%M"));
+  const fs::path folder = libraryDir() / "situations" / charaFolder(chara[0]) / charaFolder(chara[1]) / (stamp + "_" + id);
   std::error_code ec;
   fs::create_directories(folder, ec);
   if (ec) return L"Not saved: could not create " + folder.wstring();
@@ -1033,8 +1493,8 @@ std::wstring finishTag() {
       << "  \"tags\": [],\n"
       << "  \"created\": " << jsonlite::quote(localTime("%Y-%m-%dT%H:%M:%S")) << ",\n"
       << "  \"game_build\": " << jsonlite::quote(GAME_BUILD) << ",\n"
-      << "  \"characters\": { \"you\": " << you_chara << ", \"opponent\": " << opp_chara << " },\n"
-      << "  \"captured_slot\": { \"you\": \"p" << (you + 1) << "\" },\n"
+      << "  \"mod_version\": " << jsonlite::quote(SITUATION_LIBRARY_VERSION) << ",\n"
+      << "  \"characters\": { \"p1\": " << chara[0] << ", \"p2\": " << chara[1] << " },\n"
       << "  \"length_frames\": " << length << ",\n"
       << "  \"start\": {\n"
       << "    \"method\": \"semantic\",\n"
@@ -1042,56 +1502,34 @@ std::wstring finishTag() {
       << "    \"stage_relative\": true,\n"
       << "    \"camera\": { \"center\": " << (cam.center - stage_mid) << ", \"left\": " << (cam.left - stage_mid)
       << ", \"right\": " << (cam.right - stage_mid) << " },\n"
-      << "    \"you\": " << sideJson(s0.side[you], stage_mid, "    ") << ",\n"
-      << "    \"opponent\": " << sideJson(s0.side[opp], stage_mid, "    ") << ",\n"
+      << "    \"p1\": " << sideJson(s0.side[0], stage_mid, "    ") << ",\n"
+      << "    \"p2\": " << sideJson(s0.side[1], stage_mid, "    ") << ",\n"
       << "    \"input_history\": {\n"
-      << "      \"you\": " << jsonlite::quote(historyHex(history[you])) << ",\n"
-      << "      \"opponent\": " << jsonlite::quote(historyHex(history[opp])) << "\n"
+      << "      \"p1\": " << jsonlite::quote(historyHex(history[0])) << ",\n"
+      << "      \"p2\": " << jsonlite::quote(historyHex(history[1])) << "\n"
       << "    },\n"
-      << "    \"pressed_again\": { \"you\": \"" << hex(repress[you], 4) << "\", \"opponent\": \"" << hex(repress[opp], 4) << "\" }\n"
+      << "    \"pressed_again\": { \"p1\": \"" << hex(repress[0], 4) << "\", \"p2\": \"" << hex(repress[1], 4) << "\" }\n"
       << "  },\n"
       << "  \"source\": { \"kind\": \"" << (tag.replay ? "replay" : "training") << "\", \"round\": " << buffer[tagged].round
       << ", \"game_frame\": " << buffer[tagged].frame << ", \"stage_mid\": " << stage_mid << " },\n"
       << "  \"reset\": { \"mode\": \"auto\", \"after_frames\": " << length << " },\n"
-      << "  \"opponent\": { \"script\": \"opponent.txt\", \"then\": \"idle\" },\n"
-      << "  \"you\": { \"lead_in\": \"you_lead_in.txt\", \"reference\": \"you_reference.txt\" },\n"
+      << "  \"scripts\": {\n"
+      << "    \"p1\": { \"file\": " << jsonlite::quote(scriptFile(0, chara[0])) << ", \"then\": \"idle\" },\n"
+      << "    \"p2\": { \"file\": " << jsonlite::quote(scriptFile(1, chara[1])) << ", \"then\": \"idle\" }\n"
+      << "  },\n"
       << "  \"as_recorded_note\": \"original inputs for the drift check; edit the .txt scripts, not this\",\n"
       << "  \"as_recorded\": {\n"
-      << "    \"you\": " << rleJson(you_inputs) << ",\n"
-      << "    \"opponent\": " << rleJson(opp_inputs) << "\n"
+      << "    \"p1\": " << rleJson(inputs[0]) << ",\n"
+      << "    \"p2\": " << rleJson(inputs[1]) << "\n"
       << "  }\n"
       << "}\n";
   }
 
-  // the editable scripts, as Eddienput playback files (eddie.h)
-  {
-    const std::string who = std::format("{} vs {}, round {}", charaFolder(you_chara), charaFolder(opp_chara), buffer[handover].round);
-    const std::string facing = "Directions are relative to this character's facing (6 = forward), like Eddienput's P1 side.";
-    struct Script {
-      const char *file;
-      const std::vector<uint16_t> &frames;
-      std::vector<std::string> comments;
-    } scripts[] = {
-        {"opponent.txt", opp_inputs,
-         {"Opponent (" + charaFolder(opp_chara) + "), " + who + ": from the situation's start frame, " +
-              std::to_string(opp_inputs.size()) + " frames.",
-          "You take over after " + std::to_string(lead_in) + " frames.", facing,
-          "Edit freely (startmix / option <weight> / endmix for a random mixup per rep). When it runs out, \"then\" in",
-          "situation.json decides what follows: idle, block, crouch_block or dummy."}},
-        {"you_lead_in.txt", lead,
-         {"You (" + charaFolder(you_chara) + "), " + who + ": your inputs from the start frame until you take over (" +
-              std::to_string(lead_in) + " frames).",
-          facing}},
-        {"you_reference.txt", reference,
-         {"You (" + charaFolder(you_chara) + "), " + who + ": what you did after the takeover in the original (" +
-              std::to_string(reference.size()) + " frames). Not played; kept for comparison.",
-          facing}},
-    };
-    for (const auto &sc : scripts) {
-      std::ofstream f(folder / sc.file, std::ios::out | std::ios::trunc | std::ios::binary);
-      if (!f) return L"Not saved: could not write " + widen(sc.file);
-      f << eddie::write(sc.frames, sc.comments);
-    }
+  // one editable script per character, as Eddienput playback files (eddie.h)
+  for (int s = 0; s < 2; ++s) {
+    std::ofstream f(folder / scriptFile(s, chara[s]), std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!f) return L"Not saved: could not write " + widen(scriptFile(s, chara[s]));
+    f << eddie::write(inputs[s], scriptComments(s, chara[s], chara[0], chara[1], round, lead_in, inputs[s].size()));
   }
 
   // context.csv: per-frame state for checking playback later (offset 0 = start frame, tag at frames_before_tag)
@@ -1099,7 +1537,7 @@ std::wstring finishTag() {
     std::ofstream f(folder / "context.csv", std::ios::out | std::ios::trunc);
     if (f) {
       f << "offset,game_frame,timer";
-      for (const char *p : {"you", "opp"}) {
+      for (const char *p : {"p1", "p2"}) {
         f << ',' << p << "_state," << p << "_action_time," << p << "_pos_x," << p << "_pos_y," << p << "_vel_x," << p << "_hp,"
           << p << "_tension," << p << "_risc," << p << "_can_act," << p << "_in_hitstun," << p << "_in_blockstun," << p << "_input";
       }
@@ -1109,7 +1547,7 @@ std::wstring finishTag() {
         const Frame &fr = buffer[i];
         if (fr.round != s0.round) continue;
         f << static_cast<long long>(i) - static_cast<long long>(start) << ',' << fr.frame << ',' << fr.timer;
-        for (int s : {you, opp}) {
+        for (int s = 0; s < 2; ++s) {
           const SideState &x = fr.side[s];
           f << ',' << x.state << ',' << x.action_time << ',' << (x.pos_x - stage_mid * 1000) << ',' << x.pos_y << ',' << x.vel_x << ','
             << x.hp << ',' << x.tension << ',' << x.risc << ',' << (x.can_act ? 1 : 0) << ',' << (x.in_hitstun ? 1 : 0) << ','
@@ -1129,20 +1567,34 @@ std::wstring finishTag() {
 
 namespace {
 
+// load a situation as the character on your side (you_side) against the other loaded character
 std::wstring loadFolder(const fs::path &folder) {
   if (session.active) logRep("switched");
-  Loaded loaded;
+  auto *engine = asw_engine::get();
+  if (!engine || !engine->players[0].entity || !engine->players[1].entity) return L"No battle";
+  const int you = engine->players[you_side].entity->chara_id, opp = engine->players[1 - you_side].entity->chara_id;
+  Header h;
   std::string error;
-  if (!loadFile(folder, loaded, error)) {
+  if (!readHeader(folder, h, error)) return L"Could not load " + folder.filename().wstring() + L": " + widen(error);
+  const int slot = slotFor(h.chara, you, opp, you_side);
+  if (slot < 0) {
+    return L"This situation is " + folderLabel(h.chara[0], h.chara[1]) + L", loaded is " + folderLabel(you, opp);
+  }
+  Loaded loaded;
+  if (!loadFile(folder, loaded, error, slot)) {
     session.active = false;
     return L"Could not load " + folder.filename().wstring() + L": " + widen(error);
   }
+  rememberPractiseAs(you);
   session.sit = std::move(loaded);
   session.reps = 0;
+  session.last_grade.clear();
   session.active = true;
   const std::wstring rep_error = startRep();
   if (!rep_error.empty()) return rep_error;
-  return widen(session.sit.name) + (session.sit.build_mismatch ? L" (saved on another game version)" : L"");
+  const size_t conds = session.sit.success.size();
+  return widen(session.sit.name) + (session.sit.build_mismatch ? L" (saved on another game version)" : L"") +
+         (conds ? std::format(L"  (graded: {} condition{})", conds, conds == 1 ? L"" : L"s") : L"");
 }
 
 std::string seconds(int frames) { return std::format("{:.1f} s", frames / 60.0); }
@@ -1157,14 +1609,31 @@ std::wstring situation::toggleLibrary() {
   auto *engine = asw_engine::get();
   if (!engine || !engine->players[0].entity || !engine->players[1].entity) return L"No battle";
   library = Library{};
+  if (!you_side_chosen) {
+    const int remembered = rememberedSide(engine->players[0].entity->chara_id, engine->players[1].entity->chara_id);
+    if (remembered >= 0) you_side = remembered;
+  }
   library.you = engine->players[you_side].entity->chara_id;
   library.opp = engine->players[1 - you_side].entity->chara_id;
-  for (const auto &folder : listFolder(library.you, library.opp)) {
+  int converted = 0;
+  for (fs::path folder : listMatchup(library.you, library.opp)) {
     Entry e;
+    std::string error;
+    Header h;
+    // situations saved before 17 Dec 2026 are converted on the spot (and may move folder)
+    if (readHeader(folder, h, error) && h.schema != SCHEMA) {
+      fs::path now;
+      if (migrateFolder(folder, now, error)) {
+        folder = now;
+        ++converted;
+        readHeader(folder, h, error);
+      }
+    }
     e.folder = folder;
     Loaded l;
-    std::string error;
-    if (loadFile(folder, l, error)) {
+    const int slot = error.empty() ? slotFor(h.chara, library.you, library.opp, you_side) : -1;
+    if (error.empty() && slot < 0) error = "characters don't match";
+    if (error.empty() && loadFile(folder, l, error, slot)) {
       e.name = l.name;
       e.created = l.created;
       e.lead_in = l.lead_in;
@@ -1175,6 +1644,8 @@ std::wstring situation::toggleLibrary() {
     }
     library.all.push_back(std::move(e));
   }
+  if (converted) notice(std::format(L"Converted {} situation{} to the new format", converted, converted == 1 ? L"" : L"s"));
+  std::sort(library.all.begin(), library.all.end(), [](const Entry &a, const Entry &b) { return a.folder.filename() > b.folder.filename(); });
   Library::View all{"All", {}};
   for (size_t i = 0; i < library.all.size(); ++i) all.items.push_back(i);
   library.views.push_back(std::move(all));
@@ -1205,7 +1676,7 @@ std::wstring situation::libraryKeys(bool up, bool down, bool left, bool right, b
   if (up) library.cursor = (library.cursor + n - 1) % n;
   if (down) library.cursor = (library.cursor + 1) % n;
   if (!select) return L"";
-  const Entry &e = library.entries[library.cursor];
+  const Entry e = library.entries[library.cursor];
   if (!e.error.empty()) return L"Can't load " + widen(e.name) + L": " + widen(e.error);
   // the characters could have changed under the open list (character select is outside training, but be safe)
   auto *engine = asw_engine::get();
@@ -1218,12 +1689,13 @@ situation::LibraryView situation::libraryView() {
   LibraryView view;
   if (!library.open) return view;
   const int n = static_cast<int>(library.entries.size());
-  view.title = std::format(L"Library: {}   (you P{})", folderLabel(library.you, library.opp), you_side + 1);
+  view.title = std::format(L"Library: {}   (you play {} on P{}, Y switches)", folderLabel(library.you, library.opp),
+                           widen(charaFolder(library.you)), you_side + 1);
   if (library.views.size() > 1) {
     view.title += std::format(L"   < {} >   ({} of {})", widen(library.views[library.view].name), library.view + 1, library.views.size());
   }
   if (n == 0) {
-    view.rows.push_back({L"No situations for this matchup yet. Tag some with T (Y switches your side).", false, false});
+    view.rows.push_back({L"No situations for this matchup yet. Tag some with T, in a replay or here.", false, false});
     view.footer = L"[L close]";
     return view;
   }
@@ -1253,7 +1725,7 @@ std::wstring situation::reset() {
   std::wstring reloaded;
   std::error_code ec;
   auto newest = fs::last_write_time(session.sit.folder / "situation.json", ec);
-  for (const char *file : {"opponent.txt", "you_lead_in.txt", "you_reference.txt"}) {
+  for (const auto &file : session.sit.files) {
     std::error_code ec2;
     const auto t = fs::last_write_time(session.sit.folder / file, ec2);
     if (!ec2) newest = std::max(newest, t);
@@ -1261,7 +1733,7 @@ std::wstring situation::reset() {
   if (newest != session.sit.mtime && !ec) {
     Loaded fresh;
     std::string error;
-    if (!loadFile(session.sit.folder, fresh, error)) {
+    if (!loadFile(session.sit.folder, fresh, error, session.sit.you_slot)) {
       reloaded = L"  (edit not loaded, playing the previous version: " + widen(error) + L")";
     } else {
       const int reps = session.reps;
@@ -1270,7 +1742,7 @@ std::wstring situation::reset() {
       reloaded = L"  (reloaded edits)";
     }
   }
-  const std::wstring last = reveal ? revealText() : L"";
+  const std::wstring last = repSummary();
   const std::wstring error = startRep();
   if (!error.empty()) return error;
   return std::format(L"Rep {}{}{}", session.reps, reloaded, last.empty() ? L"" : L"   " + last);
@@ -1288,6 +1760,8 @@ std::wstring situation::close() {
 bool situation::active() { return session.active; }
 
 void situation::stop() {
+  event_log::discardRep();
+  you_side_chosen = false;
   library.open = false;
   tag.active = false;
   reset_due = false;
@@ -1304,8 +1778,7 @@ std::wstring situation::pollNotice() {
 std::wstring situation::statusLine() {
   if (tag.active && !buffer.empty()) {
     const std::wstring takeover = tag.takeover < 0 ? L"takeover at start" : std::format(L"takeover at +{}", tag.takeover - tag.frame);
-    return std::format(L"TAG  {} / {}  as P{}   {}   [I takeover here  T end]", buffer.back().frame - tag.frame, MAX_TAG_FRAMES,
-                       you_side + 1, takeover);
+    return std::format(L"TAG  {} / {}   {}   [I takeover here  T end]", buffer.back().frame - tag.frame, MAX_TAG_FRAMES, takeover);
   }
   if (session.active && getGameMode() == GAME_MODE_TRAINING) {
     const int f = actionset::framesSinceRebuild();

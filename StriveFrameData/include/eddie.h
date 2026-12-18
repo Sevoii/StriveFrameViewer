@@ -54,8 +54,9 @@ struct Script {
 bool parse(const std::string &text, Script &out, std::string &error);
 
 // choose an option for each mixup (by weight) and play the result through Eddienput's press/release rules: one
-// facing-relative RECFLG per frame. `chosen` gets the option index picked for each part (0 for fixed parts).
-std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<int> &chosen);
+// facing-relative RECFLG per frame. `chosen` gets the option index picked for each part (0 for fixed parts). `starts`,
+// if given, gets the output frame each part starts on (-1 for a skipped mixup), for grading anchors.
+std::vector<uint16_t> play(const Script &script, std::mt19937 &rng, std::vector<int> &chosen, std::vector<int> *starts = nullptr);
 
 // the same, always taking the first option of each mixup
 std::vector<uint16_t> playFirst(const Script &script);

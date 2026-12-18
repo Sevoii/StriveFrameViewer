@@ -8,7 +8,9 @@
 #include "menu.h"
 #include "rewind.h"
 #include "sigscan.h"
+#include "version.h"
 #include "takeover.h"
+#include "event_log.h"
 #include "framedump.h"
 #include "dummy_script.h"
 #include "action_set.h"
@@ -120,7 +122,7 @@ public:
 
 class Keybinds {
 public:
-  static const int BUTTON_COUNT = 31;
+  static const int BUTTON_COUNT = 32;
 
   int TOGGLE_FRAMEBAR_BUTTON = VK_F1;
   int TOGGLE_HITBOX_BUTTON = VK_F2;
@@ -168,6 +170,7 @@ public:
   int SITUATION_CLOSE_BUTTON = 'H';
   int TAKEOVER_MARK_BUTTON = 'I'; // while tagging: you take over here
   int REVEAL_BUTTON = 'V';        // training: reveal which mixup option came up after each rep
+  int EVENT_FEED_BUTTON = 'N';    // training and replays: on-screen event feed (event_log.h)
 
   // debug (training mode only): dump the training objects' properties, to find the training options by name
   int OBJECT_DUMP_BUTTON = 'G';
@@ -182,7 +185,8 @@ public:
                                SCRIPT_RECORD_BUTTON, SCRIPT_PLAY_BUTTON,
                                SLOT_DIAG_BUTTON, ACTION_TEST_BUTTON, REBUILD_BUTTON,
                                TAG_BUTTON, YOU_SIDE_BUTTON, SITUATION_LOAD_BUTTON, SITUATION_CLOSE_BUTTON,
-                               OBJECT_DUMP_BUTTON, LIBRARY_SELECT_BUTTON, TAKEOVER_MARK_BUTTON, REVEAL_BUTTON};
+                               OBJECT_DUMP_BUTTON, LIBRARY_SELECT_BUTTON, TAKEOVER_MARK_BUTTON, REVEAL_BUTTON,
+                               EVENT_FEED_BUTTON};
 
   // seek distance in frames (60/s, negative = back) requested this tick, 0 if none; the last listed bind wins
   int seekFrames() {
@@ -423,6 +427,19 @@ void drawLibrary() {
   ctx.drawOutlinedText(left + PAD, footer_y, Unreal::FString(view.footer.c_str()), 1.2);
 }
 
+// event feed (N): the last few events, newest at the bottom
+void drawEventFeed() {
+  const GAME_MODE mode = getGameMode();
+  if ((mode != GAME_MODE_TRAINING && mode != GAME_MODE_REPLAY) || !event_log::feedOn()) return;
+  static DrawContext ctx(0.0, 0.0);
+  ctx.update();
+  const auto lines = event_log::feedLines();
+  ctx.drawOutlinedText(60, 640, Unreal::FString(L"EVENTS   [N hide]"), 1.2);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    ctx.drawOutlinedText(60, 690 + static_cast<int>(i) * 44, Unreal::FString(lines[i].c_str()), 1.2);
+  }
+}
+
 // the notice line in training mode (drawTakeoverStatus only draws in replays)
 void drawTrainingNotice() {
   if (getGameMode() != GAME_MODE_TRAINING) return;
@@ -475,6 +492,7 @@ void hook_MatchStart(AREDGameState_Battle *GameState) {
   dummyscript::stop();
   actionset::stopPlayback();
   situation::stop();
+  event_log::reset();
   BindWatcherI::clearInputs();
 
   orig_MatchStart(GameState);
@@ -498,6 +516,7 @@ void hook_AHUDPostRender(void *hud) {
     drawScriptStatus();
     drawSituationStatus();
     drawLibrary();
+    drawEventFeed();
     drawTrainingNotice();
   }
 
@@ -521,6 +540,7 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
     dummyscript::setAllowed(false);
     actionset::stopPlayback();
     situation::stop();
+    event_log::reset();
     orig_UpdateBattle(GameState, DeltaTime);
     return;
   }
@@ -565,6 +585,7 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
   const bool menu_left_pressed = keybindings.getButtonState(keybindings.MENU_LEFT_BUTTON);
   const bool menu_right_pressed = keybindings.getButtonState(keybindings.MENU_RIGHT_BUTTON);
   const bool reveal_pressed = keybindings.getButtonState(keybindings.REVEAL_BUTTON);
+  const bool event_feed_pressed = keybindings.getButtonState(keybindings.EVENT_FEED_BUTTON);
   keybindings.resetButtons();
 
   if (record_pressed) framedump::toggle(GameState);
@@ -587,6 +608,7 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
     if (tag_pressed) situation::toggleTag();
     if (takeover_mark_pressed) situation::markTakeover();
     if (you_side_pressed) situation::toggleYouSide();
+    if (event_feed_pressed) takeoverNotice(event_log::toggleFeed());
   }
   if (offline_training) {
     situation::beforeTick();
@@ -664,7 +686,11 @@ void hook_UpdateBattleSub(AREDGameState_Battle *GameState, float DeltaTime, bool
   if (game_state.roundActive) the_bar.addFrame();
   framedump::afterUpdate(GameState);
   if (getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle) actionset::afterFrame();
-  if ((getGameMode() == GAME_MODE_TRAINING || getGameMode() == GAME_MODE_REPLAY) && !GameState->bNetworkBattle) situation::afterFrame(GameState);
+  if ((getGameMode() == GAME_MODE_TRAINING || getGameMode() == GAME_MODE_REPLAY) && !GameState->bNetworkBattle) {
+    situation::afterFrame(GameState);
+    // after the frame bar (its active test) and the recorder (its row) have sampled this frame
+    event_log::afterFrame();
+  }
 
   // a reset queued by this frame happens on the next one, so this frame still belongs to the old round
   checkRoundEvents(GameState);
@@ -704,9 +730,9 @@ public:
   StriveFrameData()
   : CppUserModBase() {
     ModName = STR("Strive Frame Data");
-    ModVersion = STR("1.04-takeover");
+    ModVersion = SITUATION_LIBRARY_VERSION_W;
     ModDescription = STR("A tool to display frame advantage.");
-    ModAuthors = STR("pbozai, Sevoi, WistfulHopes (replay takeover)");
+    ModAuthors = STR("pbozai, Sevoi, WistfulHopes (replay takeover), Situation Library");
     UpdateBattle_Detour = nullptr;
     UpdateBattleSub_Detour = nullptr;
     UpdatePauseState_Detour = nullptr;
@@ -717,7 +743,7 @@ public:
     // other than the one you're currently building with somehow.
     // ModIntendedSDKVersion = STR("2.6");
 
-    Output::send<LogLevel::Verbose>(STR("Strive Frame Viewer Started\n"));
+    Output::send<LogLevel::Verbose>(STR("Strive Frame Viewer Started (Situation Library {})\n"), SITUATION_LIBRARY_VERSION_W);
   }
 
   ~StriveFrameData() override {}

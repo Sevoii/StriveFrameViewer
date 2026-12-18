@@ -25,6 +25,7 @@ Windows and the Steam version only. Offline only: see [Online play](#online-play
 9. [Online play](#online-play)
 10. [After a game update](#after-a-game-update)
 11. [Version control](#version-control)
+12. [Making a release](#making-a-release)
 
 ## What gets installed
 
@@ -163,21 +164,25 @@ Each rep restores HP, tension, burst and RISC from the situation. The refill set
 | F10 | Training, replays | Frame recorder on or off (CSV + raw capture) |
 | T | Training, replays | Tag start; press again to end the tag (ends by itself after 6 s) |
 | I | While tagging | You take over here (default: at the tag start) |
-| Y | Training, replays | Switch which side is you (default P1) |
+| Y | Training | Switch which character you practise as (default: the one you practised as last, else P1) |
 | L | Training | Library panel: Up/Down choose, Enter loads, Left/Right switch decks, L closes |
 | F9 | Training | Reset the rep (re-reads edited scripts) |
 | H | Training | Close the situation |
 | V | Training | Reveal on or off: after each rep, which mixup option came up |
+| N | Training, replays | Event feed on or off: the last few events (move, hit, blocked, whiff, dash...) on screen |
 
 Debug keys from development, safe to ignore: K (rebuild a recorder row from `rebuild.txt`), J (set an action from
 `action_test.txt`), O / P (record P1 and play it on P2), U (rollback slot dump, replays), G (training object dump).
 
 ### Tag a situation
 
-1. In a replay (or training), press **Y** if you play the P2 character, so "you" is the right side.
-2. Press **T** where the situation should start. A status line counts frames.
-3. Press **I** at the moment you want to take control. Skip it to take control at the start.
-4. Press **T** again to end it.
+Situations are neutral: both characters are saved as they were (P1 and P2), and you pick which one to practise as when
+you drill it. The name is the matchup and where it came from, like "Elphelt vs Johnny - round 2, 0:41" (P1 first, the
+round clock at the takeover) or "Sol vs Johnny - training 14:05"; rename it in the app.
+
+1. In a replay (or training), press **T** where the situation should start. A status line counts frames.
+2. Press **I** at the moment you want to take control. Skip it to take control at the start.
+3. Press **T** again to end it.
 
 If a character is partway through their own move at the start, or pressed a button just before it, the start moves
 back to the nearest clean frame (up to 5 s), and the inputs in between are replayed. A tag inside the "Let's Rock"
@@ -186,20 +191,40 @@ why.
 
 ### Drill it
 
-1. In training mode, with the same two characters (either side), press **L**.
-2. Pick a situation and press **Enter**.
+1. In training mode, with the same two characters (either side), press **L**. The title says who you practise as;
+   **Y** switches (in a mirror match, Y picks the side). It remembers your choice for next time.
+2. Pick a situation and press **Enter**. Every situation for the matchup is listed, newest first, whichever side the
+   characters were on when it was recorded.
 3. The status line shows **WATCH n** while both sides replay, then **GO** when you have control.
 
+The first time L opens on a library with situations from before this format, they're converted (the notice says how
+many). Script edits, "then", mixup names and grading conditions carry over to the character you were practising as.
+
 The rep resets by itself half a second after the situation's length runs out. **F9** resets it early. Each rep is
-logged in `reps.jsonl`.
+logged in `reps.jsonl`, and what happened in it (moves, hits, blocks, whiffs, movement) is written to its own events
+file under `reps\`.
+
+### Grade it
+
+Give a situation **success conditions** in the companion app (Grading, under the scripts) and every rep is graded:
+the notice after the rep says **PASS 2/2**, or **FAIL** with the first failed condition and why (for example
+"blocked crouching, needed standing" or "hit 4f after the window closed"). `reps.jsonl` records the result of each
+condition. Conditions are kept per character you practise as, so practising as either side can have its own. Each
+condition is one event (blocked, hit, whiff, dash, jump...), by you or the opponent, optionally a move,
+a guard stance, a counter hit, a frame window, or "must not happen". Windows count from when you take over unless you
+pick another anchor: the rep start, a mixup in the CPU's script, a named mixup option, or an earlier condition. For a
+mixup, name its options and add one condition per option with "Applies when ... comes up". The rep keeps running until
+the last window closes. The format is described in `StriveFrameData/include/grading.h`.
 
 **DRIFT** on the status line means the playback stopped matching the recording for some reason other than you playing
 differently or an edit. It's logged too.
 
-### Edit the opponent
+### Edit the scripts
 
-Each situation has `opponent.txt`, an Eddienput playback file. Edit it in a text editor or in the companion app, save,
-and press F9 in game. For example, a random mixup after a fixed start:
+Each situation has one Eddienput playback file per character, `p1_<Character>.txt` and `p2_<Character>.txt`. When
+you practise as a character, its script plays for you until the takeover; when it's the CPU, all of it plays. Edit
+them in a text editor or in the companion app, save, and press F9 in game. For example, a random mixup after a fixed
+start:
 
 ```
 configs\ggst.json
@@ -213,8 +238,8 @@ endmix
 ```
 
 Directions are relative to the character's facing (6 = forward). Buttons are P K S H D, plus Dash and RC. When the
-script runs out, `"then"` in `situation.json` decides what follows: `idle`, `block`, `crouch_block`, or `dummy` (your
-training dummy settings).
+script runs out, its `"then"` in `situation.json` (under `scripts`) decides what that character does as the CPU:
+`idle`, `block`, `crouch_block`, or `dummy` (your training dummy settings).
 
 ## The companion app
 
@@ -239,11 +264,13 @@ Under `Win64\`:
 
 | Path | What |
 | --- | --- |
-| `StriveFrameViewer_library\situations\<you>\<opponent>\<time>_<id>\` | One situation: `situation.json`, `opponent.txt`, `you_lead_in.txt`, `you_reference.txt`, `context.csv` |
+| `StriveFrameViewer_library\situations\<P1>\<P2>\<time>_<id>\` | One situation: `situation.json`, `p1_<Character>.txt`, `p2_<Character>.txt`, `context.csv` |
 | `StriveFrameViewer_library\decks\*.json` | Decks (made in the app) |
-| `StriveFrameViewer_library\reps.jsonl` | One line per rep: when, how it ended, drift, mixup picks |
+| `StriveFrameViewer_library\reps.jsonl` | One line per rep: when, who you played as, how it ended, drift, mixup picks, grading, its events file |
+| `StriveFrameViewer_library\reps\*.jsonl` | One file per rep: the events in it, one per line (see `include/event_log.h`) |
 | `StriveFrameViewer_library\_deleted\` | Situations deleted from the app |
-| `StriveFrameViewer_dumps\` | F10 recordings and debug output |
+| `StriveFrameViewer_library\settings.json` | The characters you practised as, most recent first (the library starts on their side) |
+| `StriveFrameViewer_dumps\` | F10 recordings (`dump_`, `raw_`, and `events_` with the events found) and debug output |
 | `UE4SS.log` | The mod's log |
 
 Back up `StriveFrameViewer_library`: it's the long-term archive, and situations keep working after the replays they
@@ -280,7 +307,7 @@ local changes to your fork, from Git Bash in the repo:
 ./tools/push_fork.sh <your GitHub username>
 ```
 
-It commits everything in `StriveFrameData/`, `tools/`, `docs/`, `prereqs/`, `README.md`, `.gitignore` and
+It commits everything in `StriveFrameData/`, `tools/`, `docs/`, `tests/`, `prereqs/`, `README.md`, `.gitignore` and
 `CMakeLists.txt`, adds your fork as the `fork` remote if it's missing, and pushes the branch. Create the fork on GitHub
 first (Fork button on [Sevoii/StriveFrameViewer](https://github.com/Sevoii/StriveFrameViewer)). The first push asks you
 to sign in to GitHub (Git for Windows opens a browser window).
@@ -294,3 +321,38 @@ To get upstream fixes later:
 git fetch origin
 git merge origin/master
 ```
+
+## Making a release
+
+1. Bump the version in both `StriveFrameData/include/version.h` and `VERSION` in `tools/companion/server.py`. The
+   packaging script refuses to run if they differ.
+2. If the game patched, update the move data from Dustloop:
+
+   ```bash
+   python tools/update_dustloop.py
+   ```
+
+   It writes `tools/companion/data/dustloop/MoveData_GGST.json` and prints which moves were added, removed or changed
+   per character since the last run. Look over the changes, then commit the file. If nothing changed, the file is left
+   alone. It checks Dustloop's robots.txt first and stops if automated access is disallowed. The data ships in the
+   release with the companion app; the file credits Dustloop, and check Dustloop's licence terms before the first
+   release that includes it.
+3. Build (see [Build](#build)) and test in game.
+4. Package:
+
+   ```bash
+   python tools/package_release.py
+   ```
+
+   This writes `Packages/SituationLibrary-<version>.zip` and a `.sha256` file next to it. It refuses if `main.dll`
+   is older than the source, so a stale build can't be shipped by mistake. The zip unpacks straight into `Win64` and
+   holds the loader, UE4SS, settings, `mods.txt`, the mod, the companion app (users need Python 3.9+) and
+   `Situation Library README.txt`, which is `docs/RELEASE_README.txt`.
+5. Commit and push (`./tools/push_fork.sh <username>`), then tag and publish on your fork's Releases page:
+
+   ```bash
+   git tag v0.1.0
+   git push fork v0.1.0
+   ```
+
+   On GitHub, open Releases > Draft a new release, pick the tag, and attach the zip and `.sha256`.

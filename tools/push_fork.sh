@@ -28,7 +28,7 @@ if [[ "$PIN_NOW" != "$PIN_EXPECTED" ]]; then
 fi
 
 # Only the project's own files. build/ and local config are ignored by .gitignore.
-git add -- StriveFrameData tools docs README.md .gitignore .gitattributes prereqs CMakeLists.txt
+git add -- StriveFrameData tools docs tests README.md .gitignore .gitattributes prereqs CMakeLists.txt
 
 if git diff --cached --quiet; then
   echo "Nothing new to commit."

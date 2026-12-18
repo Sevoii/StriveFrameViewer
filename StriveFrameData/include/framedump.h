@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 class AREDGameState_Battle;
 
 /*
@@ -14,6 +16,11 @@ class AREDGameState_Battle;
                       asw_engine and the first 0x4000 of asw_scene, every frame.
                       Used offline to find fields nobody has mapped yet (health, tension, burst, RISC, combo
                       counter, timer) by correlating value changes with what happened on screen.
+
+    events_<time>.jsonl  the events found while recording (event_log.h), with "f" = the CSV row.
+
+  The last six CSV columns (14 Dec 2026) are the frame bar's active test per side: p1_hitbox_active,
+  p1_projectile_active, p1_old_projectile_active, then the same for p2. They come last so older column positions hold.
 
   Raw format (little endian):
     "SFVRAW1\0"
@@ -35,5 +42,8 @@ void afterUpdate(AREDGameState_Battle *GameState);
 
 // stop and close files (mode change, match start)
 void stop();
+
+// the <time> part of the current recording's file names ("" when not recording)
+std::string currentStamp();
 
 } // namespace framedump

@@ -53,7 +53,7 @@ async function loadLibrary(select) {
     return;
   }
   $('#library-path').textContent = state.lib.exists
-    ? `Library: ${state.lib.library}`
+    ? `Library: ${state.lib.library}  (app ${state.lib.version})`
     : `Library folder not found: ${state.lib.library}. Start the game with the mod once, or run server.py --library <path>.`;
   fillFilters();
   if (select !== undefined) state.selected = select;
@@ -61,23 +61,25 @@ async function loadLibrary(select) {
   if (state.selected) open(state.selected);
 }
 
+// situations are neutral (P1 / P2 as recorded): the two filters match either character, in either order
 function fillFilters() {
-  for (const [id, key, label] of [['#filter-you', 'you', 'You: any'], ['#filter-opp', 'opponent', 'Opponent: any']]) {
+  for (const [id, label] of [['#filter-you', 'Character: any'], ['#filter-opp', 'With: any']]) {
     const sel = $(id);
     const keep = sel.value;
-    const names = [...new Set(state.lib.situations.map((s) => s[key]))].sort();
+    const names = [...new Set(state.lib.situations.flatMap((s) => [s.p1, s.p2]))].sort();
     sel.replaceChildren(el('option', { value: '', textContent: label }), ...names.map((n) => el('option', { value: n, textContent: n })));
     sel.value = names.includes(keep) ? keep : '';
   }
 }
 
 function matches(s) {
-  const you = $('#filter-you').value, opp = $('#filter-opp').value;
-  if (you && s.you !== you) return false;
-  if (opp && s.opponent !== opp) return false;
+  const a = $('#filter-you').value, b = $('#filter-opp').value;
+  const pair = [s.p1, s.p2];
+  if (a && !pair.includes(a)) return false;
+  if (b && !(a === b ? s.p1 === a && s.p2 === b : pair.includes(b))) return false;
   const q = $('#search').value.trim().toLowerCase();
   if (!q) return true;
-  return [s.name, s.notes, (s.tags || []).join(' '), s.you, s.opponent].join(' ').toLowerCase().includes(q);
+  return [s.name, s.notes, (s.tags || []).join(' '), s.p1, s.p2].join(' ').toLowerCase().includes(q);
 }
 
 function renderSide() {
@@ -99,7 +101,9 @@ function renderSide() {
     return;
   }
 
-  const shown = state.lib.situations.filter(matches);
+  // grouped by matchup whichever character was P1, newest first within a group
+  const shown = state.lib.situations.filter(matches)
+    .sort((x, y) => x.matchup.localeCompare(y.matchup) || y.folder.localeCompare(x.folder));
   if (!state.lib.situations.length) {
     list.append(el('p', { className: 'side-empty', textContent: 'No situations yet. In a replay or training mode, press T where a situation starts and T again to save it.' }));
     return;
@@ -107,10 +111,11 @@ function renderSide() {
   if (!shown.length) list.append(el('p', { className: 'side-empty', textContent: 'Nothing matches the search.' }));
   let group = '';
   for (const s of shown) {
-    const g = `${s.you} vs ${s.opponent}`;
+    const g = s.matchup;
     if (g !== group) { list.append(el('div', { className: 'group', textContent: g })); group = g; }
     const meta = el('span', { className: 'row-meta' });
-    if (s.error) meta.append(el('span', { className: 'badge bad', textContent: "Won't load" }));
+    if (s.old && [2, 3].includes(s.schema)) meta.append(el('span', { className: 'badge', textContent: 'Old format' }));
+    else if (s.error) meta.append(el('span', { className: 'badge bad', textContent: "Won't load" }));
     else meta.append(el('span', { textContent: `${seconds(s.lead_in)} watch, ${seconds(s.length)} play` }));
     if (s.mixups) meta.append(el('span', { textContent: 'Mixup' }));
     if (s.reps && s.reps.count) meta.append(el('span', { textContent: `${s.reps.count} reps` }));
@@ -131,7 +136,7 @@ function open(key) {
 
 // ---------------------------------------------------------------- situation detail
 
-const SCRIPT_TABS = [['opponent', 'Opponent'], ['you_lead_in', 'Your lead-in'], ['you_reference', 'Your reference']];
+const SIDE_KEYS = ['p1', 'p2'];
 
 async function openSituation(path) {
   let d;
@@ -165,7 +170,7 @@ async function openSituation(path) {
   const facts = $('[data-facts]', node);
   const src = s.source || {};
   facts.append(
-    el('span', { textContent: `You play ${s.you}${j.captured_slot ? ` (${j.captured_slot.you.toUpperCase()} when saved)` : ''}` }),
+    el('span', { textContent: `P1 ${s.p1}, P2 ${s.p2}: practise as either` }),
     el('span', { textContent: `Watch ${seconds(s.lead_in)}, then play ${seconds(s.length)}` }),
     el('span', { textContent: `Saved ${when(s.created)}${src.kind ? ` from ${src.kind === 'replay' ? 'a replay' : 'training'}, round ${src.round}` : ''}` }),
     el('span', { textContent: s.reps.count ? `Played ${s.reps.count} times${s.reps.drifts ? `, ${s.reps.drifts} drifted` : ''}` : 'Not played yet' }),
@@ -173,14 +178,12 @@ async function openSituation(path) {
   const warn = $('[data-warn]', node);
   const warnings = [];
   if (s.error) warnings.push(s.error);
-  if (!s.scripted) warnings.push('Saved before scripts were Eddienput files: inputs can only be edited in situation.json. Re-tag it to edit them here.');
   if (warnings.length) { warn.hidden = false; warn.textContent = warnings.join(' '); }
 
   // details form
-  const notes = $('[data-notes]', node), tags = $('[data-tags]', node), then = $('[data-then]', node);
+  const notes = $('[data-notes]', node), tags = $('[data-tags]', node);
   notes.value = s.notes || '';
   tags.value = (s.tags || []).join(', ');
-  then.value = s.then || 'idle';
   const deckBox = $('[data-deck-checks]', node);
   const inDeck = {};
   if (!state.lib.decks.length) deckBox.append(el('span', { textContent: 'No decks yet (Decks tab).' }));
@@ -191,12 +194,12 @@ async function openSituation(path) {
   }
   const saveMeta = $('[data-save-meta]', node), metaState = $('[data-meta-state]', node);
   const dirtyMeta = () => { saveMeta.disabled = false; metaState.textContent = 'Unsaved changes'; };
-  for (const input of [name, notes, tags, then, ...Object.values(inDeck)]) input.addEventListener('input', dirtyMeta);
+  for (const input of [name, notes, tags, ...Object.values(inDeck)]) input.addEventListener('input', dirtyMeta);
   saveMeta.onclick = async () => {
     try {
       await api('/api/situation/meta', {
         method: 'POST',
-        body: { path, name: name.value, notes: notes.value, tags: tags.value.split(',').map((t) => t.trim()).filter(Boolean), then: then.value },
+        body: { path, name: name.value, notes: notes.value, tags: tags.value.split(',').map((t) => t.trim()).filter(Boolean) },
       });
       for (const deck of state.lib.decks) {
         const want = inDeck[deck.file].checked, has = deck.situations.includes(path);
@@ -205,26 +208,36 @@ async function openSituation(path) {
         await api('/api/deck', { method: 'POST', body: { file: deck.file, name: deck.name, situations } });
       }
       saveMeta.disabled = true;
-      metaState.textContent = 'Saved. In game: F9 picks up the end behaviour, the L panel shows the new name.';
+      metaState.textContent = 'Saved. The L panel in game shows the new name.';
       loadLibrary();
     } catch (e) { toast(e.message, true); }
   };
 
-  // scripts (situations saved before schema 3 have none to edit)
-  if (s.scripted) setupScripts(node, d, path);
-  else $('.scripts', node).hidden = true;
+  // old-format situations: nothing to edit until the mod converts them
+  if (s.old) {
+    $('.scripts', node).hidden = true;
+    $('[data-grading]', node).hidden = true;
+  } else {
+    const timeline = setupScripts(node, d, path);
+    setupGrading(node, d, path, timeline); // grading.js
+  }
 
-  // reps
+  // reps: click one to see its conditions and events
   const tbody = $('[data-reps] tbody', node);
   const reps = [...d.reps].reverse().slice(0, 12);
-  if (!reps.length) tbody.append(el('tr', {}, el('td', { colSpan: 5, textContent: 'No reps yet. Load it in training with L.' })));
+  if (!reps.length) tbody.append(el('tr', {}, el('td', { colSpan: 7, textContent: 'No reps yet. Load it in training with L.' })));
   for (const r of reps) {
-    tbody.append(el('tr', {},
+    const result = r.result === 'pass' ? 'PASS' : r.result === 'fail' ? 'FAIL' : '';
+    const row = el('tr', { className: r.events || r.conditions ? 'clickable' : '' },
       el('td', { textContent: when(r.time) }),
+      el('td', { textContent: s[r.as || 'p1'] || '' }),
       el('td', { textContent: seconds(r.frames || 0) }),
       el('td', { textContent: { auto: 'Auto reset', reset: 'F9', closed: 'Closed', switched: 'Switched' }[r.end] || r.end }),
+      el('td', { textContent: result, className: r.result ? `result ${r.result}` : '' }),
       el('td', { textContent: r.drift_frame == null ? '' : `Frame ${r.drift_frame}` }),
-      el('td', { textContent: (r.mixups || []).join(', ') })));
+      el('td', { textContent: (r.mixups || []).join(', ') }));
+    tbody.append(row);
+    if (row.className) row.onclick = () => toggleRepDetail(row, r, d);
   }
 }
 
@@ -240,7 +253,8 @@ const CELL = 15, LABEL = 84, RULER = 20, STATE_ROW = 20, DIR_ROW = 22, BTN_ROW =
 
 function setupScripts(node, d, path) {
   const s = d.summary;
-  const rec = d.json.as_recorded ? { you: eddie.parseRle(d.json.as_recorded.you), opp: eddie.parseRle(d.json.as_recorded.opponent) } : null;
+  const rec = d.json.as_recorded ? { p1: eddie.parseRle(d.json.as_recorded.p1 || []), p2: eddie.parseRle(d.json.as_recorded.p2 || []) } : null;
+  const thenSel = $('[data-then]', node), thenLabel = $('[data-then-label]', node);
   const tabs = $('[data-script-tabs]', node);
   const text = $('[data-text]', node), parseOut = $('[data-parse]', node);
   const save = $('[data-save-script]', node), revert = $('[data-revert]', node);
@@ -249,18 +263,18 @@ function setupScripts(node, d, path) {
 
   const ed = { key: null, saved: '', frames: [], editable: false, sel: null, anchor: null, undo: [] };
 
-  // what to compare with and label for each script: recorded inputs, the character's recorded state, offsets
+  // what to compare with and label for each character's script: its recorded inputs and states (input frame i plays
+  // on rep frame i + 1), and the takeover
   function info(key) {
-    const lead = s.lead_in;
-    if (key === 'opponent') return { rec: rec && rec.opp, state: (i) => d.context[i + 1] && d.context[i + 1].opp, takeover: lead, span: lead + s.length };
-    if (key === 'you_lead_in') return { rec: rec && rec.you.slice(0, lead), state: (i) => d.context[i + 1] && d.context[i + 1].you, takeover: lead, span: lead };
-    return { rec: rec && rec.you.slice(lead), state: (i) => d.context[lead + i + 1] && d.context[lead + i + 1].you, takeover: -1, span: s.length };
+    return { rec: rec && rec[key], state: (i) => d.context[i + 1] && d.context[i + 1][key], takeover: s.lead_in, span: s.lead_in + s.length };
   }
 
   function select(key) {
     if (ed.key && text.value !== ed.saved && !confirm('Discard the unsaved changes to this script?')) return;
     ed.key = key;
     for (const b of tabs.children) b.setAttribute('aria-selected', b.dataset.key === key);
+    thenLabel.textContent = `${s[key]} as the CPU, after this script`;
+    thenSel.value = s.scripts[key].then || 'idle';
     ed.saved = d.scripts[key] || '';
     text.value = ed.saved;
     text.readOnly = !(key in d.scripts);
@@ -327,7 +341,7 @@ function setupScripts(node, d, path) {
     const x0 = LABEL;
     const xOf = (i) => x0 + i * CELL;
 
-    // beyond the script: what "then" does (opponent) or nothing
+    // beyond the script: what "then" does when this character is the CPU
     if (ed.frames.length < n) { g.fillStyle = 'rgba(255,255,255,0.025)'; g.fillRect(xOf(ed.frames.length), RULER, (n - ed.frames.length) * CELL, height - RULER); }
 
     // ruler: every 10 frames (numbers under the takeover label are left out)
@@ -487,13 +501,35 @@ function setupScripts(node, d, path) {
     } catch (e) { toast(e.message, true); }
   };
 
-  for (const [key, label] of SCRIPT_TABS) {
-    const tab = el('button', { textContent: label, onclick: () => select(key) });
+  thenSel.onchange = async () => {
+    try {
+      await api('/api/situation/meta', { method: 'POST', body: { path, cpu: { [ed.key]: { then: thenSel.value } } } });
+      s.scripts[ed.key].then = thenSel.value;
+      toast(`${s[ed.key]} as the CPU: ${thenSel.selectedOptions[0].textContent.toLowerCase()} after the script. F9 in game picks it up.`);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  for (const key of SIDE_KEYS) {
+    const tab = el('button', { textContent: `${s[key]} (${key.toUpperCase()})`, onclick: () => select(key) });
     tab.setAttribute('role', 'tab');
     tab.dataset.key = key;
     tabs.append(tab);
   }
-  select('opponent');
+  select('p2');
+
+  // for the grading editor: the selected frames as rep frames (rep frame f plays input frame f - 1), and whose
+  // recorded action starts the selection
+  return {
+    selection() {
+      if (!ed.sel) return null;
+      const first = ed.sel[0] + 1, last = ed.sel[1] + 1;
+      const side = ed.key; // p1 / p2
+      const at = (f) => { const row = d.context[f]; return row ? row[side] : null; };
+      let action = null;
+      for (let f = first; f <= last && !action; ++f) if (at(f) && !at(f).startsWith('CmnAct')) action = at(f); // a move, if any
+      return { side, first, last, action: action || at(first) };
+    },
+  };
 }
 
 // ---------------------------------------------------------------- decks
@@ -528,7 +564,7 @@ function openDeck(file) {
       const s = byPath[p];
       ol.append(el('li', {},
         el('span', { textContent: s ? s.name : `${p} (missing)` }),
-        el('small', { textContent: s ? `${s.you} vs ${s.opponent}` : '' }),
+        el('small', { textContent: s ? `${s.p1} vs ${s.p2}` : '' }),
         el('button', { className: 'button small', textContent: 'Up', disabled: i === 0, onclick: () => { [items[i - 1], items[i]] = [items[i], items[i - 1]]; changed(); render(); } }),
         el('button', { className: 'button small', textContent: 'Down', disabled: i === items.length - 1, onclick: () => { [items[i + 1], items[i]] = [items[i], items[i + 1]]; changed(); render(); } }),
         el('button', { className: 'button small quiet', textContent: 'Remove', onclick: () => { items.splice(i, 1); changed(); render(); } })));
@@ -540,7 +576,7 @@ function openDeck(file) {
     for (const s of candidates) {
       add.append(el('li', {},
         el('span', { textContent: s.name }),
-        el('small', { textContent: `${s.you} vs ${s.opponent}` }),
+        el('small', { textContent: `${s.p1} vs ${s.p2}` }),
         el('button', { className: 'button small', textContent: 'Add', onclick: () => { items.push(s.path); changed(); render(); } })));
     }
   }

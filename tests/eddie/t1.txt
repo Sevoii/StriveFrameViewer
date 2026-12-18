@@ -1,0 +1,18 @@
+configs\ggst.json
+# README examples adapted to GGST, plus holds, releases, macros, loops and a mixup
+2 3 6+P W60
+6 W1 [6] W20 ]6[
+K+P+S+H
+[2] W10 [6] W3 5 W2
+[S] W4 ]S[ W2 S S W1 [H+D] W3 ]H+D[
+QCF+K W2 *623+S W1 Backdash W5 RC W1 [Dash] W3 ]Dash[
+loop 3
+  2 W1 K W2
+endloop
+startmix
+  option 60
+    6 W1 [6] W10 K
+  option 40
+    6 W1 [6] W10 ]6[ W9 K
+endmix
+[4] W5 5+P W1

@@ -24,10 +24,20 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from names import Names, is_move  # noqa: E402
+
+if sys.version_info < (3, 9):
+    sys.exit(f"The companion app needs Python 3.9 or newer (this is {sys.version.split()[0]}).")
+
+VERSION = "0.1.0"  # keep in step with StriveFrameData/include/version.h
+
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
 CONFIG = HERE / "companion_config.json"
-DEFAULT_LIBRARY = Path(r"C:\Program Files (x86)\Steam\steamapps\common\GUILTY GEAR STRIVE\RED\Binaries\Win64\StriveFrameViewer_library")
+# In a release the app sits in Win64 next to the library; in the repo it doesn't, so fall back to the Steam default
+NEXT_TO_GAME = HERE.parent / "StriveFrameViewer_library"
+STEAM_LIBRARY = Path(r"C:\Program Files (x86)\Steam\steamapps\common\GUILTY GEAR STRIVE\RED\Binaries\Win64\StriveFrameViewer_library")
 
 # Same table as the mod (situation.cpp charaName): folder names only, files store the ID
 CHARA = ["Sol", "Ky", "May", "Axl", "Chipp", "Potemkin", "Faust", "Millia", "Zato", "Ramlethal",
@@ -44,7 +54,98 @@ def chara_folder(cid):
     return f"Chara{cid}"
 
 
-SCRIPT_FILES = {"opponent": "opponent.txt", "you_lead_in": "you_lead_in.txt", "you_reference": "you_reference.txt"}
+# drill grading (StriveFrameData/include/grading.h): the app checks and edits conditions; the mod grades
+STANCES = ("standing", "crouching", "air")
+REP_EVENT_FILES = 20  # recent reps whose events feed the move pickers
+
+
+def validate_success(success, mixup_names):
+    """The same checks as grading::parse in the mod, so a bad condition is caught here rather than in game.
+    Returns the cleaned list (known keys only, in a fixed order) or raises ApiError."""
+    if success is None:
+        return None
+    if not isinstance(success, list):
+        raise ApiError('"success" must be a list of conditions')
+    option_names = {n for m in mixup_names or [] for n in m if n}
+    names, out = [], []
+    for i, c in enumerate(success, 1):
+        def bad(what):
+            raise ApiError(f"condition {i}: {what}")
+        if not isinstance(c, dict):
+            bad("must be an object")
+        clean = {}
+        if c.get("label"):
+            clean["label"] = str(c["label"])[:120]
+        event = str(c.get("event") or "")
+        if not event:
+            bad('needs an event (hit, blocked, whiff, ...)')
+        clean["event"] = event
+        attacker = c.get("attacker") or ""
+        if attacker not in ("", "you", "opponent"):
+            bad('"attacker" must be you or opponent')
+        if attacker:
+            clean["attacker"] = attacker
+        if c.get("move"):
+            clean["move"] = str(c["move"])[:60]
+        actions = c.get("actions") or []
+        if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+            bad('"actions" must be a list of action names')
+        if actions:
+            clean["actions"] = actions
+        stance = c.get("stance") or ""
+        if stance and stance not in STANCES:
+            bad('"stance" must be standing, crouching or air')
+        if stance:
+            clean["stance"] = stance
+        if c.get("hit"):
+            if not isinstance(c["hit"], int) or c["hit"] < 1:
+                bad('"hit" must be a number from 1')
+            clean["hit"] = c["hit"]
+        if isinstance(c.get("counter"), bool):
+            clean["counter"] = c["counter"]
+        frm = c.get("from") or "takeover"
+        if frm not in ("start", "takeover") and not re.fullmatch(r"mixup:[1-9][0-9]*", frm) and not frm.startswith("option:") and frm not in names:
+            bad(f'"from": "{frm}" isn\'t start, takeover, mixup:N, option:NAME or the name of an earlier condition')
+        if frm.startswith("option:") and frm[7:] not in option_names:
+            bad(f"no mixup option is named {frm[7:]}")
+        if frm != "takeover":
+            clean["from"] = frm
+        w = c.get("within")
+        if w is not None:
+            if not (isinstance(w, list) and len(w) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in w)):
+                bad('"within" must be [first, last]')
+            if w[0] < 0 or w[1] < w[0]:
+                bad('"within" needs 0 <= first <= last')
+            clean["within"] = w
+        if c.get("not"):
+            clean["not"] = True
+        when = c.get("when")
+        if when is not None:
+            if not isinstance(when, dict):
+                bad('"when" must be an object')
+            if isinstance(when.get("option"), str):
+                if when["option"] not in option_names:
+                    bad(f"no mixup option is named {when['option']}")
+                clean["when"] = {"option": when["option"]}
+            else:
+                m, o = when.get("mixup", 1), when.get("option")
+                if not isinstance(m, int) or not isinstance(o, int) or m < 1 or o < 1:
+                    bad('"when" needs {"mixup": N, "option": M} (from 1) or {"option": "name"}')
+                clean["when"] = {"mixup": m, "option": o}
+        if c.get("name"):
+            if clean.get("not"):
+                bad("a \"not\" condition can't be named: it has no event to count from")
+            clean["name"] = str(c["name"])
+            names.append(clean["name"])
+        out.append(clean)
+    return out
+
+
+# Schema 4 (17 Dec 2026): neutral situations, P1 / P2 as recorded, one script per character (situation.cpp). Older
+# ones are converted by the mod when its library panel opens for their matchup.
+SCHEMA = 4
+SIDES = ("p1", "p2")
+MOVEMENT = ("CmnActFDash", "CmnActBDash", "CmnActJumpPre", "CmnActAirFDash", "CmnActAirBDash", "CmnActBurst", "CmnActRomanCancel")
 THEN_VALUES = ["idle", "block", "crouch_block", "dummy"]
 MAX_IMPORT = 20 * 1024 * 1024
 
@@ -59,6 +160,7 @@ class Library:
     def __init__(self, root: Path):
         self.root = root
         self.lock = threading.Lock()
+        self.names = Names(folder_name=chara_folder)
 
     @property
     def situations(self):
@@ -99,30 +201,43 @@ class Library:
 
     def summary(self, folder: Path, reps):
         rel = self.rel(folder)
-        you, opp = rel.split("/")[:2]
-        item = {"path": rel, "you": you, "opponent": opp, "folder": folder.name}
+        a, b = rel.split("/")[:2]
+        item = {"path": rel, "p1": a, "p2": b, "folder": folder.name, "matchup": " vs ".join(sorted((a, b)))}
         try:
             data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
             item.update(name=folder.name, error=f"situation.json unreadable: {e}")
             return item
         start = data.get("start", {})
-        opp_json = data.get("opponent", {})
-        then = opp_json.get("then") if "script" in opp_json else ((opp_json.get("options") or [{}])[0].get("then"))
-        mixups = False
-        if (folder / "opponent.txt").is_file():
-            mixups = bool(re.search(r"^\s*startmix\b", (folder / "opponent.txt").read_text(encoding="utf-8", errors="replace"), re.M))
         r = reps.get(rel, [])
         item.update(
             name=data.get("name", folder.name), notes=data.get("notes", ""), tags=data.get("tags", []),
             created=data.get("created", ""), schema=data.get("schema"), game_build=data.get("game_build", ""),
-            lead_in=start.get("frames_before_tag", 0), length=data.get("length_frames", 0), then=then or "idle",
-            source=data.get("source", {}), mixups=mixups, scripted="script" in opp_json,
+            lead_in=start.get("frames_before_tag", 0), length=data.get("length_frames", 0), source=data.get("source", {}),
             reps={"count": len(r), "drifts": sum(1 for x in r if x.get("drift_frame") is not None),
                   "last": r[-1]["time"] if r else None},
+            passes=sum(1 for x in r[-20:] if x.get("result") == "pass"),
+            graded_reps=sum(1 for x in r[-20:] if x.get("result") in ("pass", "fail")),
         )
-        if data.get("schema") not in (2, 3):
-            item["error"] = f"schema {data.get('schema')} isn't loaded by the mod (re-tag it)"
+        if data.get("schema") != SCHEMA:
+            item["old"] = True
+            item["error"] = ("Saved in the old format: open the library in game (L) with this matchup loaded and the mod "
+                             "converts it." if data.get("schema") in (2, 3) else f"schema {data.get('schema')} can't be loaded (tag it again)")
+            return item
+        chars = data.get("characters", {})
+        item["chars"] = {k: chars.get(k) for k in SIDES}
+        item["p1"], item["p2"] = chara_folder(chars.get("p1")), chara_folder(chars.get("p2"))
+        item["matchup"] = " vs ".join(sorted((item["p1"], item["p2"])))
+        item["scripts"] = {}
+        for k in SIDES:
+            sc = (data.get("scripts") or {}).get(k) or {}
+            text = ""
+            if sc.get("file") and (folder / sc["file"]).is_file():
+                text = (folder / sc["file"]).read_text(encoding="utf-8", errors="replace")
+            item["scripts"][k] = {"file": sc.get("file", ""), "then": sc.get("then", "idle"),
+                                  "mixups": bool(re.search(r"^\s*startmix\b", text, re.M))}
+        item["mixups"] = any(v["mixups"] for v in item["scripts"].values())
+        item["graded"] = {k: len(((data.get("practise") or {}).get(k) or {}).get("success") or []) for k in SIDES}
         return item
 
     def list(self):
@@ -143,11 +258,16 @@ class Library:
     def detail(self, rel):
         folder = self.folder(rel)
         data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
+        reps = self.reps().get(rel, [])
+        summary = self.summary(folder, {rel: reps})
+        if summary.get("old"):
+            return {"summary": summary, "json": data, "scripts": {}, "context": [], "reps": reps[-50:], "actions": {}, "dustloop": {}}
         scripts = {}
-        for key, file in SCRIPT_FILES.items():
-            p = folder / file
-            if p.is_file():
-                scripts[key] = p.read_text(encoding="utf-8", errors="replace")
+        for k in SIDES:
+            file = ((data.get("scripts") or {}).get(k) or {}).get("file")
+            if file and (folder / file).is_file():
+                scripts[k] = (folder / file).read_text(encoding="utf-8", errors="replace")
+        # context.csv: each character's recorded action per frame, from the start frame (offset 0)
         context = []
         ctx = folder / "context.csv"
         if ctx.is_file():
@@ -164,10 +284,42 @@ class Library:
                             continue
                     except (KeyError, ValueError):
                         continue
-                    context.append({"you": v[col.get("you_state", 0)], "opp": v[col.get("opp_state", 0)]})
-        reps = self.reps().get(rel, [])
-        return {"summary": self.summary(folder, {rel: reps}), "json": data, "scripts": scripts, "context": context,
-                "reps": reps[-50:]}
+                    context.append({k: v[col[f"{k}_state"]] if f"{k}_state" in col else "" for k in SIDES})
+        # moves seen for each character (the recording, then recent reps' events), in notation, for the condition editor
+        chars = data.get("characters", {})
+        seen = {k: set() for k in SIDES}
+        for row in context:
+            for k in SIDES:
+                seen[k].add(row[k])
+        for r in reps[-REP_EVENT_FILES:]:
+            you = r.get("as") if r.get("as") in SIDES else "p1"
+            other = "p2" if you == "p1" else "p1"
+            for e in self.rep_events(r.get("events", ""), quiet=True):
+                if e.get("move") and e.get("side") in ("you", "opponent"):
+                    seen[you if e["side"] == "you" else other].add(e["move"])
+        actions = {k: self.names.table(chars.get(k), [a for a in seen[k] if is_move(a) or a in MOVEMENT]) for k in SIDES}
+        return {"summary": summary, "json": data, "scripts": scripts, "context": context, "reps": reps[-50:],
+                "actions": actions, "dustloop": {k: self.names.moves(chars.get(k)) for k in SIDES}}
+
+    def rep_events(self, rel, quiet=False):
+        """one rep's events file (reps/<file>.jsonl under the library)"""
+        if not rel or not re.fullmatch(r"reps/[A-Za-z0-9_.-]+\.jsonl", rel):
+            if quiet:
+                return []
+            raise ApiError("bad events file")
+        path = self.root / rel
+        if not path.is_file():
+            if quiet:
+                return []
+            raise ApiError("no such events file", HTTPStatus.NOT_FOUND)
+        out = []
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+        return out
 
     # ---- writing ----
 
@@ -203,30 +355,66 @@ class Library:
             if "tags" in body:
                 tags = body["tags"] if isinstance(body["tags"], list) else []
                 data["tags"] = sorted({str(t).strip().lower()[:40] for t in tags if str(t).strip()})
-            if "then" in body:
-                if body["then"] not in THEN_VALUES:
-                    raise ApiError(f"then must be one of {', '.join(THEN_VALUES)}")
-                opp = data.setdefault("opponent", {})
-                if "script" in opp:
-                    opp["then"] = body["then"]
+            if data.get("schema") != SCHEMA and ("cpu" in body or "practise" in body):
+                raise ApiError("convert it first: open the library in game (L) with this matchup loaded")
+            # per character as the CPU: what follows its script, and names for its mixup options
+            for k, cpu in (body.get("cpu") or {}).items():
+                if k not in SIDES or not isinstance(cpu, dict):
+                    raise ApiError("cpu settings are per side: p1 or p2")
+                sc = data.setdefault("scripts", {}).setdefault(k, {})
+                if "then" in cpu:
+                    if cpu["then"] not in THEN_VALUES:
+                        raise ApiError(f"then must be one of {', '.join(THEN_VALUES)}")
+                    sc["then"] = cpu["then"]
+                if "mixup_names" in cpu:
+                    mn = cpu["mixup_names"]
+                    if not isinstance(mn, list) or not all(isinstance(m, list) for m in mn):
+                        raise ApiError("mixup_names must be a list of lists of names")
+                    mn = [[str(n).strip()[:40] for n in m] for m in mn]
+                    for m in mn:
+                        named = [n for n in m if n]
+                        if len(named) != len(set(named)):
+                            raise ApiError("two options of one mixup have the same name")
+                    if any(any(m) for m in mn):
+                        sc["mixup_names"] = mn
+                    else:
+                        sc.pop("mixup_names", None)
+            # per character you practise as: the grading conditions (checked against the other script's mixup names)
+            for k, pr in (body.get("practise") or {}).items():
+                if k not in SIDES or not isinstance(pr, dict):
+                    raise ApiError("practise settings are per side: p1 or p2")
+                other = "p2" if k == "p1" else "p1"
+                names = ((data.get("scripts") or {}).get(other) or {}).get("mixup_names")
+                try:
+                    success = validate_success(pr.get("success"), names)
+                except ApiError as e:
+                    raise ApiError(f"practising as {chara_folder(data['characters'][k])}: {e}")
+                mine = data.setdefault("practise", {}).setdefault(k, {})
+                if success:
+                    mine["success"] = success
                 else:
-                    for option in opp.get("options", []):
-                        option["then"] = body["then"]
+                    mine.pop("success", None)
+                    if not mine:
+                        data["practise"].pop(k)
+                if not data["practise"]:
+                    data.pop("practise")
             self.write_json(folder / "situation.json", data)
         return self.summary(folder, self.reps())
 
     def write_script(self, rel, key, text):
         folder = self.folder(rel)
-        if key not in SCRIPT_FILES:
-            raise ApiError("unknown script")
-        if not (folder / SCRIPT_FILES[key]).is_file():
-            raise ApiError("this situation has no Eddienput scripts (saved before schema 3)")
+        data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
+        file = ((data.get("scripts") or {}).get(key) or {}).get("file") if key in SIDES else None
+        if data.get("schema") != SCHEMA or not file:
+            raise ApiError("unknown script (old-format situations are converted when the library opens in game)")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", file) or not (folder / file).is_file():
+            raise ApiError("the script file is missing")
         if len(text) > 1_000_000:
             raise ApiError("script too long")
         with self.lock:
-            tmp = folder / (SCRIPT_FILES[key] + ".tmp")
+            tmp = folder / (file + ".tmp")
             tmp.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
-            os.replace(tmp, folder / SCRIPT_FILES[key])
+            os.replace(tmp, folder / file)
         return {"ok": True}
 
     def delete(self, rel):
@@ -305,7 +493,10 @@ class Library:
         prefix = json_names[0][: -len("situation.json")]
         try:
             data = json.loads(z.read(json_names[0]).decode("utf-8"))
-            you, opp = chara_folder(data["characters"]["you"]), chara_folder(data["characters"]["opponent"])
+            chars = data["characters"]
+            # schema 4: situations/<P1>/<P2>/; older: situations/<you>/<opponent>/ (the mod converts it later)
+            you, opp = (chara_folder(chars["p1"]), chara_folder(chars["p2"])) if "p1" in chars else \
+                (chara_folder(chars["you"]), chara_folder(chars["opponent"]))
         except (ValueError, KeyError, TypeError):
             raise ApiError("situation.json in the zip is unreadable")
         base = re.sub(r"[^A-Za-z0-9_-]+", "_", prefix.strip("/").rsplit("/", 1)[-1] or f"imported_{data.get('id', 'x')}")
@@ -359,10 +550,15 @@ def make_handler(lib: Library):
             q = dict(urllib.parse.parse_qsl(url.query))
             route = (method, url.path)
             if route == ("GET", "/api/library"):
-                return self.send_json({"library": str(lib.root), "exists": lib.root.is_dir(),
+                return self.send_json({"version": VERSION, "library": str(lib.root), "exists": lib.root.is_dir(),
                                        "situations": lib.list(), "decks": lib.list_decks()})
             if route == ("GET", "/api/situation"):
                 return self.send_json(lib.detail(q.get("path", "")))
+            if route == ("GET", "/api/rep_events"):
+                return self.send_json({"events": lib.rep_events(q.get("file", ""))})
+            if route == ("GET", "/api/names"):
+                cid = int(q.get("chara", "-1"))
+                return self.send_json({"moves": lib.names.moves(cid), "links": lib.names.links(cid)})
             if route == ("GET", "/api/export"):
                 data, name = lib.export_zip(q.get("path", ""))
                 self.send_response(HTTPStatus.OK)
@@ -384,6 +580,12 @@ def make_handler(lib: Library):
                     return self.send_json(lib.write_script(b.get("path", ""), b.get("key", ""), str(b.get("text", ""))))
                 if url.path == "/api/situation/delete":
                     return self.send_json(lib.delete(b.get("path", "")))
+                if url.path == "/api/names":
+                    cid, action = b.get("chara"), str(b.get("action", ""))
+                    if not isinstance(cid, int) or not action or not re.fullmatch(r"[A-Za-z0-9_]+", action):
+                        raise ApiError("bad character or action name")
+                    lib.names.set_link(cid, action, str(b.get("notation", "")).strip()[:60])
+                    return self.send_json({"ok": True, "notation": lib.names.lookup(cid, action)[0]})
                 if url.path == "/api/deck":
                     return self.send_json(lib.save_deck(b))
                 if url.path == "/api/deck/delete":
@@ -441,7 +643,12 @@ def main():
             config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except ValueError:
             pass
-    library = Path(args.library or config.get("library") or DEFAULT_LIBRARY)
+    if args.library or config.get("library"):
+        library = Path(args.library or config["library"])
+    elif (HERE.parent / "GGST-Win64-Shipping.exe").is_file():
+        library = NEXT_TO_GAME
+    else:
+        library = STEAM_LIBRARY
     if args.library:
         CONFIG.write_text(json.dumps({"library": str(library)}, indent=2) + "\n", encoding="utf-8")
     if not library.is_dir():
@@ -449,7 +656,7 @@ def main():
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(Library(library)))
     url = f"http://127.0.0.1:{args.port}/"
-    print(f"Situation Library: {url}  (library: {library})  Ctrl+C to stop")
+    print(f"Situation Library {VERSION}: {url}  (library: {library})  Ctrl+C to stop")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:

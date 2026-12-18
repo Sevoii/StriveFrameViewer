@@ -14,6 +14,7 @@
   --dir: #c9d3e6;
   --warn: #f0a23a;
   --error: #ff7a6e;
+  --pass: #5fc98f;
   --display: "Barlow Condensed", "Arial Narrow", sans-serif;
   --body: "Barlow", "Segoe UI", system-ui, sans-serif;
 }
@@ -169,6 +170,44 @@ fieldset.field legend { padding: 0 4px; }
 .parse.bad { color: var(--error); }
 
 /* reps */
+.then-row { display: flex; gap: 10px; align-items: center; color: var(--muted); font-size: 14px; margin: 4px 0 8px; }
+.then-row select { color: var(--text); }
+.practise-row { display: flex; gap: 6px; align-items: center; margin: 4px 0 12px; }
+.practise-label { color: var(--muted); font-size: 14px; margin-right: 6px; }
+.practise-row button { background: var(--raised); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 4px 12px; cursor: pointer; font: inherit; }
+.practise-row button[aria-selected="true"] { color: var(--text); border-color: var(--k); }
+.practise-row button small { color: var(--muted); }
+.grading { margin-top: 22px; border-top: 1px solid var(--line); padding-top: 14px; max-width: 1100px; }
+.grading h3 { margin-top: 0; }
+.mixup-row { display: flex; gap: 8px; align-items: center; margin: 4px 0; color: var(--muted); font-size: 14px; }
+.mixup-row input { width: 130px; }
+.conditions { display: flex; flex-direction: column; gap: 10px; }
+.cond { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 8px 10px; }
+.cond-head { display: flex; gap: 8px; align-items: center; }
+.cond-n { font-family: var(--display); font-weight: 700; color: var(--muted); width: 18px; }
+.cond-desc { flex: 1; min-width: 0; font-weight: 500; }
+.cond-fields { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; }
+.cf { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
+.cf input, .cf select { color: var(--text); font-size: 14px; }
+.cf input.num { width: 64px; }
+.cf input.wide { width: 320px; }
+.cf input.short { width: 110px; }
+.chips { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.chip { display: inline-flex; gap: 2px; align-items: center; background: var(--raised); border: 1px solid var(--line); border-radius: 3px; padding: 0 2px 0 6px; color: var(--text); font-size: 14px; }
+.chip button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 3px; }
+.unnamed { margin-top: 12px; color: var(--muted); font-size: 14px; }
+.unnamed summary { cursor: pointer; }
+.unnamed-row { display: flex; gap: 10px; align-items: center; margin: 4px 0; }
+.unnamed-row code { color: var(--text); min-width: 200px; }
+.reps tr.clickable { cursor: pointer; }
+.reps tr.clickable:hover td { background: var(--panel); }
+.reps td.result.pass, .rep-conds li.pass b { color: var(--pass); font-weight: 600; }
+.reps td.result.fail, .rep-conds li.fail b { color: var(--error); font-weight: 600; }
+.rep-conds li.skipped { color: var(--muted); }
+.rep-detail > td { background: var(--panel); padding: 8px 12px; }
+.rep-conds { margin: 0 0 8px; padding-left: 18px; }
+table.events { font-size: 13px; }
+table.events td, table.events th { padding: 1px 14px 1px 0; }
 .reps { margin-top: 22px; }
 .reps h3 { font-size: 20px; margin-bottom: 6px; }
 .reps table { border-collapse: collapse; font-size: 14px; }

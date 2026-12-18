@@ -12,8 +12,8 @@
 <header class="top">
   <h1>Situation Library</h1>
   <input id="search" type="search" placeholder="Search names, notes and tags" aria-label="Search situations">
-  <select id="filter-you" aria-label="Your character"></select>
-  <select id="filter-opp" aria-label="Opponent"></select>
+  <select id="filter-you" aria-label="Character"></select>
+  <select id="filter-opp" aria-label="Other character"></select>
   <label class="button" id="import-label">Import zip<input id="import" type="file" accept=".zip" hidden></label>
 </header>
 
@@ -53,20 +53,13 @@
       <label class="field">Notes<textarea data-notes rows="3" placeholder="What to look for, what to try"></textarea></label>
       <div class="field-col">
         <label class="field">Tags<input data-tags placeholder="oki, corner"></label>
-        <label class="field">After the opponent's script
-          <select data-then>
-            <option value="idle">Idle</option>
-            <option value="block">Stand block</option>
-            <option value="crouch_block">Crouch block</option>
-            <option value="dummy">Training dummy settings</option>
-          </select>
-        </label>
         <fieldset class="field decks-field"><legend>In decks</legend><div data-deck-checks></div></fieldset>
       </div>
     </div>
     <div class="save-row"><button class="button primary" data-save-meta disabled>Save details</button><span data-meta-state></span></div>
 
     <div class="scripts">
+      <p class="facts">Each character has one script. Practising as a character, its first frames are played for you until the takeover; as the CPU, all of it plays.</p>
       <div class="script-tabs" role="tablist" data-script-tabs></div>
       <div class="timeline-wrap">
         <canvas class="timeline" data-timeline tabindex="0" aria-label="Input timeline: drag to select frames, then type a direction 1-9 or a button letter"></canvas>
@@ -84,11 +77,38 @@
         <button class="button quiet" data-revert disabled>Revert</button>
         <span class="parse" data-parse></span>
       </div>
+      <label class="then-row"><span data-then-label>As the CPU, after this script</span>
+        <select data-then>
+          <option value="idle">Idle</option>
+          <option value="block">Stand block</option>
+          <option value="crouch_block">Crouch block</option>
+          <option value="dummy">Training dummy settings</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="grading" data-grading>
+      <h3>Grading</h3>
+      <div class="practise-row" role="tablist" data-practise></div>
+      <p class="facts">A rep passes when every condition that applies passes. In game, the notice after each rep says PASS or FAIL and why. With no conditions, reps aren't graded.</p>
+      <div class="mixup-names" data-mixup-names></div>
+      <div class="conditions" data-conditions></div>
+      <div class="save-row">
+        <button class="button small" data-add-cond>Add condition</button>
+        <button class="button small" data-from-timeline title="Select frames on the timeline above first">Add from timeline selection</button>
+        <button class="button primary" data-save-grading disabled>Save grading</button>
+        <span data-grading-state></span>
+      </div>
+      <details class="unnamed" data-unnamed hidden>
+        <summary>Moves without notation</summary>
+        <p class="facts">Pick the Dustloop move for each. Saved in the app's name table (data/names), so it's done once per character.</p>
+        <div data-unnamed-list></div>
+      </details>
     </div>
 
     <div class="reps">
       <h3>Recent reps</h3>
-      <table data-reps><thead><tr><th>When</th><th>Played</th><th>Ended by</th><th>Drift</th><th>Mixup picks</th></tr></thead><tbody></tbody></table>
+      <table data-reps><thead><tr><th>When</th><th>As</th><th>Played</th><th>Ended by</th><th>Result</th><th>Drift</th><th>Mixup picks</th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 </template>
@@ -109,5 +129,6 @@
 
 <script src="eddie.js"></script>
 <script src="app.js"></script>
+<script src="grading.js"></script>
 </body>
 </html>

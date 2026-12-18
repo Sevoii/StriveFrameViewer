@@ -1,6 +1,7 @@
 #include "framedump.h"
 
 #include "arcsys.h"
+#include "framebar.h"
 #include "takeover.h"
 
 #include <DynamicOutput/Output.hpp>
@@ -62,6 +63,7 @@ struct Recorder {
   std::ofstream csv;
   std::ofstream raw;
   std::filesystem::path csv_path;
+  std::string stamp;
   int rows = 0;
   int last_frame = INT32_MIN;
   bool first_record = true;
@@ -124,6 +126,8 @@ void writeHeader() {
             << ',' << p << "_flags398"
             << ',' << p << "_flags3a0";
   }
+  // the frame bar's active test (14 Dec 2026), appended so the columns above keep their positions
+  for (const char *p : {"p1", "p2"}) rec.csv << ',' << p << "_hitbox_active," << p << "_projectile_active," << p << "_old_projectile_active";
   rec.csv << '\n';
 }
 
@@ -230,6 +234,7 @@ bool start() {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   const std::string stamp = timestamp();
+  rec.stamp = stamp;
   rec.csv_path = dir / ("dump_" + stamp + ".csv");
   rec.csv.open(rec.csv_path, std::ios::out | std::ios::trunc);
   rec.raw.open(dir / ("raw_" + stamp + ".bin"), std::ios::out | std::ios::trunc | std::ios::binary);
@@ -275,6 +280,8 @@ bool framedump::recording() { return rec.active; }
 
 int framedump::rowsWritten() { return rec.rows; }
 
+std::string framedump::currentStamp() { return rec.active ? rec.stamp : std::string(); }
+
 void framedump::stop() {
   if (!rec.active) return;
   rec.csv.close();
@@ -304,6 +311,12 @@ void framedump::afterUpdate(AREDGameState_Battle *) {
   }
   writePlayer(engine, 0);
   writePlayer(engine, 1);
+  const auto &active = framebar::lastActive();
+  const bool sampled = active.game_frame == frame;
+  for (int side = 0; side < 2; ++side) {
+    rec.csv << ',' << (sampled && active.hitbox[side] ? 1 : 0) << ',' << (sampled && active.projectile[side] ? 1 : 0) << ','
+            << (sampled && active.old_projectile[side] ? 1 : 0);
+  }
   rec.csv << '\n';
 
   writeRaw(engine, frame);

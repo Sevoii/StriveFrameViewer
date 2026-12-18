@@ -845,6 +845,10 @@ namespace {
 // ############################################################
 // FrameBar::Data (glue + drawing)
 
+namespace {
+framebar::ActiveSample last_active;
+}
+
 struct FrameBar::Data {
   DrawContext tool;
   FrameSampler sampler;
@@ -893,7 +897,16 @@ void FrameBar::Data::addFrame() {
   FrameSnapshot snapshot;
   if (!sampler.sample(*engine, snapshot)) return;
   history.push(game_frame, snapshot);
+
+  last_active.game_frame = game_frame;
+  for (int s = 0; s < 2; ++s) {
+    last_active.hitbox[s] = snapshot.players[s].hitbox_active;
+    last_active.projectile[s] = snapshot.players[s].projectile_active;
+    last_active.old_projectile[s] = snapshot.players[s].old_projectile_active;
+  }
 }
+
+const framebar::ActiveSample &framebar::lastActive() { return last_active; }
 
 void FrameBar::Data::reset() {
   sampler.reset();

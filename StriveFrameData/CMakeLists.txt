@@ -24,6 +24,9 @@ set(${TARGET}_Sources
         "${CMAKE_CURRENT_SOURCE_DIR}/src/situation.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/object_dump.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/eddie.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/events.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/event_log.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/grading.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/bind_watcher.cpp"
         )
 
